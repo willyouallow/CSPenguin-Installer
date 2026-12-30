@@ -112,6 +112,27 @@ DIAGNOSTICS=1 run debug
 if grep -Fq 'link has no accessible directory' "$tmp/out"; then exit 1; fi
 echo 'ok: Save As diagnostics identify broken Wine folder links without changing them'
 
+sed -n '/^echo "\[vulkan\]"$/,/^fi$/p' "$root/debug.sh" >> "$tmp/debug"
+cat > "$tmp/bin/vulkaninfo" <<'EOF'
+#!/bin/bash
+case $VK_TEST in
+    failure) exit 1 ;;
+    empty) echo 'Vulkan Instance Version: 1.3' ;;
+    legacy) [[ $# == 0 ]] || exit 1; echo 'deviceName = Test GPU' ;;
+    summary) [[ $1 == --summary ]] || exit 1; echo 'deviceName = Test GPU' ;;
+esac
+EOF
+chmod +x "$tmp/bin/vulkaninfo"
+VK_TEST=failure DIAGNOSTICS=1 run debug
+grep -Fq 'vulkaninfo failed' "$tmp/out"
+VK_TEST=empty DIAGNOSTICS=1 run debug
+grep -Fq 'vulkaninfo returned no device info' "$tmp/out"
+for mode in legacy summary; do
+    VK_TEST=$mode DIAGNOSTICS=1 run debug
+    grep -Fq 'deviceName = Test GPU' "$tmp/out"
+done
+echo 'ok: Vulkan diagnostics report failures and handle current and legacy tools'
+
 chmod +x "$SYS/lib/ld-linux.so.2"
 for bits in 64 32; do echo ok > "$ft/lib$bits/libfreetype.so.6"; done
 run install

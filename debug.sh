@@ -190,10 +190,13 @@ fi
 echo ""
 echo "[vulkan]"
 if command -v vulkaninfo &>/dev/null; then
-    _vkout="$(vulkaninfo --summary 2>/dev/null)" \
-        || _vkout="$(vulkaninfo 2>/dev/null)"
-    echo "$_vkout" | grep -E 'deviceName|driverVersion' | head -5 | sed 's/^/  /' \
-        || warn "vulkaninfo returned no device info"
+    if ! _vkout=$(vulkaninfo --summary 2>/dev/null) && ! _vkout=$(vulkaninfo 2>/dev/null); then
+        warn "vulkaninfo failed; check the Vulkan driver and device access"
+    elif [[ $_vkout == *deviceName* ]]; then
+        awk '/deviceName|driverVersion/ { print "  " $0 }' <<< "$_vkout"
+    else
+        warn "vulkaninfo returned no device info"
+    fi
 else
     warn "vulkaninfo not found (install vulkan-tools to check)"
 fi
