@@ -14,11 +14,15 @@ On Fedora 44 with an isolated Wine 11.4 environment, Weston, XWayland and llvmpi
 - **Desktop integration:** launched the bundled Wine configuration from the Paint launcher and opened a `.clip` file with Cyrillic letters, spaces and `&` through `xdg-open`. The resulting canvas showed both layers and strokes. Launching the generated desktop entry with two drawings via `gio launch` opened both tabs in a single Paint process.
 - **Runtime libraries:** isolated the Fedora library directories to simulate missing 32-bit dependencies and missing `libbz2.so.1.0` aliases. The installer identified the required packages and both FreeType builds loaded with local aliases.
 
-**Untested here:** tablet input, KDE, Linux Mint, hardware GPUs, file manager previews, sign-in, ASSETS, cloud sync and video export. An X11 clipboard read from the test session found no selection owner; cross-application clipboard support remains unconfirmed.
+In a separate hardware test, Paint EX 5.0.4 opened a 4096 × 3072 PNG on Intel HD Graphics 630 with DXVK. We created a layer, drew a stroke, undid and redid it, zoomed, rotated the view and saved a `.clip`. The file contained both layers and produced a 256 × 192 preview. We reopened it with DXVK on a GeForce GTX 1050 Ti and with WineD3D. In both cases the same 940 × 680 region of the canvas matched the saved view pixel for pixel.
+
+**Save As:** in the isolated copy, Wine's Desktop symlink pointed to a missing directory. The folder list stayed empty and Save had no effect, even with a valid Documents link. Creating the missing directory and reopening the dialog restored saving. `debug.sh` now reports broken Desktop and Documents links and leaves them untouched.
+
+**Untested here:** tablet input, 3D layers, KDE, Hyprland, Linux Mint, file manager previews, sign-in, ASSETS, cloud sync and video export. An X11 clipboard read from the test session found no selection owner; cross-application clipboard support remains unconfirmed.
 
 ## Performance measurements
 
-These are local observations on the system described above. Software rendering, the installed fonts, the selected tool group and CPU load all affect the timings.
+Unless marked as hardware tests, the measurements below used llvmpipe. The installed fonts, the selected tool group and CPU load all affect the timings.
 
 - **Eraser to brush:** in the Wine virtual desktop, alternated between the Tool Group and Brush Size tabs twice. Each run included seven `E` → `B` switches on the same canvas. The median delay from `B` to the toolbar icon changing was 207.8 and 209.4 ms with Tool Group visible, 79.9 and 76.8 ms with Brush Size visible. The Tool Group list was already in Text view. This measures UI response; pen latency remains untested.
 - **Separate-window mode:** repeated the same test with the dock visible (208.7 and 207.1 ms) and collapsed (83.3 and 83.2 ms). In single runs with another tab selected, the median was 78 ms for Brush Size and 107 ms for Tool Settings. The launcher leaves the workspace layout alone.
@@ -35,7 +39,13 @@ Alternated DXVK and WineD3D three times each, opening the same 3840 × 2160 PNG.
 - **Idle CPU:** after the canvas appeared, waited 1.5 s, then sampled process CPU time over four seconds with the pointer stationary. Paint used 50.24% of one core with DXVK and 12.50% with WineD3D. The separate wineserver process used 9.50% with either renderer.
 - **Canvas visible:** 18.14 s and 18.08 s respectively, including the grade dialog. The difference falls within run-to-run variation.
 - **Eraser to brush, Tool Group visible:** 213 ms and 216 ms respectively. Each run included one warm-up and seven measured switches. Changing the visible palette tab had a much larger effect.
-- **Functional check:** drew a stroke, undid and redid it with WineD3D. Three PNGs supplied as a mix of absolute and relative paths opened in separate tabs. The Save As dialog remained visible after the main window was raised. Saved a `.clip` from Paint, then generated its preview. Hardware rendering, pen input and 3D layers still need testing.
+- **Functional check:** drew a stroke, undid and redid it with WineD3D. Three PNGs supplied as a mix of absolute and relative paths opened in separate tabs. The Save As dialog remained visible after the main window was raised. Saved a `.clip` from Paint, then generated its preview.
+
+### Hardware test: Intel and NVIDIA
+
+We ran a copy of Paint EX 5.0.4 with Wine 11.4 in a private Niri/Xwayland session inside Weston (1600 × 1000, 60 Hz). GLX reported hardware acceleration on Intel HD Graphics 630 with Mesa 26.3.2. When both GPUs were available, the DXVK log showed device creation on the GeForce GTX 1050 Ti (driver 580.196.07). With `--wined3d`, the process loaded Wine's `wined3d.dll`. This 2D test checks device selection and process CPU usage. It does not measure 3D performance or pen latency.
+
+With the same two-layer `.clip` open, we waited 1.5 seconds after the canvas appeared and measured Paint's CPU time for about four seconds with the pointer still. In the first completed sample for each renderer, Paint used 48.9% of one core with DXVK and 11.1% with WineD3D. These figures exclude wineserver. The test host also had intermittent process creation failures, and one DXVK relaunch did not show the main window within 64 seconds. We could not establish a reliable difference in startup or brush switching times on this system.
 
 ### Launcher, previews and updates
 

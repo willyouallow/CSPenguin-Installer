@@ -26,13 +26,13 @@ Close Clip Studio and Paint before changing an existing installation. Back up yo
 One-liner via curl:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/willyouallow/CSPenguin-Installer/fix/installer-and-launcher/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/willyouallow/CSPenguin-Installer/main/install.sh | bash
 ```
 
 Or clone the repo via:
 
 ```bash
-git clone --branch fix/installer-and-launcher https://github.com/willyouallow/CSPenguin-Installer.git
+git clone https://github.com/willyouallow/CSPenguin-Installer.git
 cd CSPenguin-Installer
 ./install.sh
 ```
@@ -54,7 +54,7 @@ To refresh your existing installation (reapplies config, patches, and fonts with
 Or via curl:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/willyouallow/CSPenguin-Installer/fix/installer-and-launcher/install.sh | bash -s -- --update
+curl -fsSL https://raw.githubusercontent.com/willyouallow/CSPenguin-Installer/main/install.sh | bash -s -- --update
 ```
 
 This requires Wine and CSP to already be installed. The update preserves an existing `dxvk.conf` and the current pre-warm opt-in. It repairs missing `.clip` preview registration and restores matching runtime patches. Changed launchers are backed up as `~/.local/share/cspenguin/*.sh.bak.*`. Reapply any custom launcher edits you still need.
@@ -73,16 +73,19 @@ To install or repair the supported bundled Wine runtime without reinstalling CSP
 ./install.sh --update-wine
 ```
 
-_Note: this installs the exact Wine version tested together with its matching patches. It does not automatically select the latest upstream Wine release._
-
-or
+Or via curl:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/willyouallow/CSPenguin-Installer/fix/installer-and-launcher/install.sh | bash -s -- --update-wine
+curl -fsSL https://raw.githubusercontent.com/willyouallow/CSPenguin-Installer/main/install.sh | bash -s -- --update-wine
 ```
 
+This installs the Wine version tested with the bundled patches. If you installed Paint in a custom prefix, set `WINEPREFIX` to that directory before running either update command. The installer checks for Paint there before replacing Wine. If a required component such as `ntdll.so` or `kernel32.dll` is missing or empty, `--update-wine` verifies the archive and extracts Wine again.
+
+Wine repair refreshes the launcher scripts. To add the WineD3D and Wine configuration actions to an older desktop shortcut, run `./install.sh --update` as well.
 
 ## Windows and menus
+
+**Empty Save As dialog:** if the folder list is blank and Save has no effect, run `./debug.sh` and check the Wine Desktop and Documents links. In one test the Desktop link pointed to a missing Linux directory. Restoring the directory and reopening Save As fixed the dialog. If a link points to an external drive, check that the drive is mounted first.
 
 Use **Configure Wine for Paint** in the application shortcut menu or run `~/.local/share/cspenguin/csp-launch.sh --winecfg`. This opens the bundled Wine configuration for the Paint prefix, including Graphics and DPI settings.
 
@@ -125,7 +128,7 @@ This will migrate any old rules previous versions created and apply the current 
 
 You can add drawing paths after `--wined3d`, or set `CSP_RENDERER=wined3d` for a launcher invocation. This uses Wine's built-in DXGI and Direct3D 11 libraries for that session. It leaves DXVK installed and preserves the prefix settings. To switch back, close Paint and launch it normally. A running Paint instance keeps its renderer when opening another drawing.
 
-On a software-rendered test desktop the median idle CPU usage of Paint dropped from 50% to 12.5% of one core. Launch times and brush switches were similar. Check your own GPU, especially when working with 3D layers; the regular shortcut still uses the existing graphics settings. [Measurements and limitations](docs/upstream-issues.md#performance-measurements)
+With a 2D drawing open on an Intel/NVIDIA laptop, Paint used about 49% of one CPU core at idle with DXVK and 11% with WineD3D in one sample per mode. Repeated software-rendered tests showed a similar drop. We found no consistent startup improvement. The regular shortcut keeps the existing graphics settings. 3D layers remain untested. [Measurements and limitations](docs/upstream-issues.md#performance-measurements)
 
 **If switching from the eraser back to a brush feels slow:** choose the brush, then switch the **Tool Group** dock to **Brush Size** or **Tool Settings** while drawing. You can also collapse just that dock with its double arrow. Keep using `E` and `B` to switch tools. Return to **Tool Group** to pick another brush. This avoids redrawing the list on each switch and keeps your brushes intact. [Test results and limitations](docs/upstream-issues.md#performance-measurements)
 
@@ -179,7 +182,7 @@ THUMBNAILER=patches/thumbnailer/target/release/clip-thumbnailer python3 tests/th
 The uninstaller removes the default `~/.wine-csp` prefix, including settings and materials stored inside it. It keeps custom or symlinked prefixes. If you set `WINEPREFIX` during installation, supply the same value when uninstalling. The uninstaller backs up `kwinrulesrc` before removing CSPenguin rules.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/willyouallow/CSPenguin-Installer/fix/installer-and-launcher/uninstall.sh | bash
+curl -fsSL https://raw.githubusercontent.com/willyouallow/CSPenguin-Installer/main/uninstall.sh | bash
 ```
 
 Or if you cloned the repo:
