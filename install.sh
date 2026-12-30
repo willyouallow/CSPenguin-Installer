@@ -917,6 +917,29 @@ LAUNCHEOF
 }
 
 _write_prewarm_service() {
+    _save_launcher "$LAUNCHER_DIR/csp-prewarm.sh" <<'WARMEOF'
+#!/usr/bin/env bash
+# Paint keeps its active brush databases outside the material tree. Avoid
+# crawling downloaded assets, saved documents and WebView caches at login.
+user_dir="$WINEPREFIX/drive_c/users/$1"
+roaming="$user_dir/AppData/Roaming"
+shopt -s nullglob
+files=()
+for file in "$roaming"/CELSYS/CLIPStudioPaint/*/CacheData/SubToolPreview.sqlite \
+            "$roaming"/CELSYS/CLIPStudioPaint/*/Placement/placement.sqlite; do
+    [[ -f $file && -r $file && ! -L $file ]] && files+=("$file")
+done
+for root in "$roaming/CELSYSUserData/CELSYS" "$user_dir/Documents/CELSYS" "$roaming/CELSYS" "$user_dir/AppData/Local/CELSYS"; do
+    [[ -d $root ]] || continue
+    for file in "$root"/CLIPStudioPaintVer*/Tool/EditImageTool{.todb,DownloadTool.dtdb} \
+                "$root"/CLIPStudioPaintVer*/BrushPreset/BrushPreset.bfps \
+                "$root"/CLIPStudioCommon/MaterialDB/{CatalogMaterial.cmdb,MaterialFolderTag.mfta}; do
+        [[ -f $file && -r $file && ! -L $file ]] && files+=("$file")
+    done
+done
+# One reader, at most 8 MiB per file and 64 MiB in total. No SQLite writes.
+if (( ${#files[@]} )); then head -q -c 8M -- "${files[@]:0:8}" >/dev/null; fi
+WARMEOF
     mkdir -p "$HOME/.config/systemd/user"
     cat > "$HOME/.config/systemd/user/csp-wineserver.service" << EOF
 [Unit]
@@ -928,8 +951,8 @@ Environment="PATH=$WINE_DIR/bin:/usr/bin"
 Environment="WINEPREFIX=$WINEPREFIX"
 Environment="WINESERVER=$WINESERVER_BIN"
 Environment=WINEDEBUG=-all
-ExecStartPre=-:/usr/bin/bash -c 'for d in "\$WINEPREFIX/drive_c/users/%u"/{Documents,AppData/Roaming,AppData/Local}/CELSYS; do if [ -d "\$d" ]; then find "\$d" -type f "(" -name "*.sqlite" -o -name "*.db" ")" -exec cat {} + >/dev/null; fi; done'
 ExecStart="$WINESERVER_BIN" -f -p
+ExecStartPost=-/usr/bin/nice -n 15 "$LAUNCHER_DIR/csp-prewarm.sh" %u
 Restart=on-failure
 RestartSec=5s
 

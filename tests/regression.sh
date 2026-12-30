@@ -118,7 +118,25 @@ cmp patches/x86_64-unix-wine11.4/winegstreamer.so "$runtime/lib/wine/x86_64-unix
 grep -Fq "Exec=\"$launcher/csp-launch.sh\" %f" "$XDG_DATA_HOME/applications/clipstudiopaint.desktop"
 unit="$XDG_CONFIG_HOME/systemd/user/csp-wineserver.service"
 grep -q '^Restart=on-failure$' "$unit"
-if grep -q 'wineserver -k' "$unit"; then exit 1; fi
+grep -Fq "ExecStartPost=-/usr/bin/nice -n 15 \"$launcher/csp-prewarm.sh\" %u" "$unit"
+if grep -Eq 'wineserver -k|^ExecStartPre=' "$unit"; then exit 1; fi
+profile="$WINEPREFIX/drive_c/users/test user"
+roaming="$profile/AppData/Roaming"
+data="$roaming/CELSYSUserData/CELSYS"
+tools="$data/CLIPStudioPaintVer1_5_0/Tool"
+preview="$roaming/CELSYS/CLIPStudioPaint/1.5.0/CacheData"
+legacy="$profile/Documents/CELSYS/CLIPStudioCommon/MaterialDB"
+mkdir -p "$tools" "$preview/EBWebView" "$legacy" "$tmp/warm-test"
+touch "$preview/SubToolPreview.sqlite" "$preview/EBWebView/cache.db" "$tools/EditImageTool.todb" "$legacy/CatalogMaterial.cmdb"
+ln -s "$preview/EBWebView/cache.db" "$tools/EditImageToolDownloadTool.dtdb"
+cat > "$tmp/warm-test/head" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$@" >> "$HOME/warmed"
+EOF
+chmod +x "$tmp/warm-test/head"
+PATH="$tmp/warm-test:/usr/bin" "$launcher/csp-prewarm.sh" 'test user'
+diff -u <(printf '%s\n' -q -c 8M -- "$preview/SubToolPreview.sqlite" "$tools/EditImageTool.todb" "$legacy/CatalogMaterial.cmdb") "$HOME/warmed"
+echo 'ok: bounded post-start preloading targets brush data, previews and legacy catalogs only'
 rm "$sys32/mfplat.dll" "$XDG_DATA_HOME/thumbnailers/clip.thumbnailer"
 : > "$CALLS"
 ./install.sh -u > "$tmp/update"
