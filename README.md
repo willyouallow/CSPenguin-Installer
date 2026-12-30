@@ -1,27 +1,28 @@
 # CSPenguin-Installer
 
-This is a community fork of [parka6060/CSPenguin-Installer](https://github.com/parka6060/CSPenguin-Installer) for running CLIP STUDIO PAINT on Linux. Please report problems with this version in [the fork's issue tracker](https://github.com/willyouallow/CSPenguin-Installer/issues).
+**Install and run Clip Studio Paint on Linux with Wine.** This community fork of [CSPenguin](https://github.com/parka6060/CSPenguin-Installer) sets up a dedicated Wine environment, adds app shortcuts and lets you open `.clip` drawings from your file manager.
 
-![CSP running on Linux](assets/Screenshot_20260318_041049.png)
+[Install](#install) · [Update an existing installation](#updating) · [Test results](docs/upstream-issues.md#what-we-checked-in-this-fork) · [Report an issue](https://github.com/willyouallow/CSPenguin-Installer/issues)
 
-## Original video tutorial
+## Why use this fork?
 
-[![Watch the tutorial](https://img.youtube.com/vi/iYhEm32Lr4Y/maxresdefault.jpg)](https://www.youtube.com/watch?v=iYhEm32Lr4Y)
+- **Keep dialogs in view.** If **Save As** opens behind Paint, the [window helper](#windows-and-menus) brings it to the front inside Wine’s virtual desktop. We tested this on Niri with Xwayland.
+- **Browse and open drawings.** Select several `.clip` files to open them as tabs. In [our thumbnail test](docs/upstream-issues.md#launcher-previews-and-updates), generating a preview of a 3840 × 2160 drawing took 4.9 ms, down from 13.8 ms.
+- **Reduce idle CPU usage.** If Paint keeps the CPU busy even after you stop drawing, try [WineD3D](#startup-and-brushes) for one session. DXVK remains the default.
+- **[Repair Wine](#updating-wine) without reinstalling Paint.** The installer can restore missing Wine components. Updates preserve your `dxvk.conf` and back up launcher scripts before replacing them.
 
-**CSPenguin-Installer** sets up CLIP STUDIO PAINT on Linux with a bundled Wine runtime, desktop integration and patches for the asset store, login panels and video export. See [what we tested](docs/upstream-issues.md#what-we-checked-in-this-fork) for the current scope and limitations.
-
-The installer targets CSP 4.x and 5.x. Older versions in the menu are experimental.
+We tested **Paint EX 5.0.4** on Fedora 44 with Intel and NVIDIA graphics. A two-layer drawing retained both layers and the brush stroke after saving and reopening. Pen pressure, 3D layers and cloud sync remain untested. [Full test notes](docs/upstream-issues.md#what-we-checked-in-this-fork)
 
 ## Requirements
 
-- A **Vulkan-capable GPU**
-- A little bit of patience
+- x86-64 Linux with X11 or Xwayland and a Vulkan-capable GPU for the default DXVK setup.
+- An internet connection for setup. The installer downloads Wine and Winetricks and can install missing packages through `dnf`, `apt` or `pacman` with your approval.
 
-Everything else (Wine, Winetricks, GStreamer plugins) is detected and installed automatically by the script.
+The installer targets **Clip Studio Paint 4.x and 5.x**. Older versions in the menu are experimental. You’ll need your own Clip Studio Paint license or trial.
 
 ## Install
 
-Close Clip Studio and Paint before changing an existing installation. Back up your materials and settings first.
+Already using CSPenguin? Close Clip Studio and Paint, back up your materials and settings, then [update your existing installation](#updating).
 
 One-liner via curl:
 
@@ -45,7 +46,9 @@ Local installers run directly from the selected path. Downloads from custom URLs
 
 ## Updating
 
-To refresh your existing installation (reapplies config, patches, and fonts without re-downloading Wine or CSP):
+**Switching from the original CSPenguin installer?** You can keep your existing Paint installation. Run `--update` from a clone of this fork or use the curl command below to fetch this fork’s installer directly.
+
+Close Clip Studio and Paint and back up your materials and settings first. If you used a custom `WINEPREFIX`, export it in the same terminal. The update refreshes your launchers, shortcuts, patches, configuration and fonts without downloading Wine or Paint again.
 
 ```bash
 ./install.sh --update
@@ -162,7 +165,7 @@ Find the installed version with `ls ~/.local/share/cspenguin/wine-*/`.
 
 ## Support
 
-Before opening an issue, please search the existing issues and run `./debug.sh`. Include its output along with your distribution, desktop environment, GPU, and what you were doing when the problem occurred. The [upstream issue index](docs/upstream-issues.md) groups reports by symptom and distinguishes upstream status from tests in this fork.
+Please [report problems with this fork here](https://github.com/willyouallow/CSPenguin-Installer/issues). Search existing issues first, then run `./debug.sh` from this fork and remove any personal information from its output before sharing it. Include your distribution, desktop environment, GPU and the steps that triggered the problem. The [upstream issue index](docs/upstream-issues.md) groups reports by symptom and distinguishes upstream status from tests in this fork.
 
 ## Testing
 
@@ -191,8 +194,10 @@ Or if you cloned the repo:
 ./uninstall.sh
 ```
 
----
+## Original project and tutorial
 
-Brought to you by <https://eninabox.art/>
+Thanks to [parka6060](https://github.com/parka6060/CSPenguin-Installer) and the original CSPenguin contributors. [Original project website](https://eninabox.art/) · [Video tutorial](https://www.youtube.com/watch?v=iYhEm32Lr4Y)
 
-Maybe I'll go use krita instead...
+The video shows the original installer. Use the [commands above](#install) to install this fork.
+
+![Clip Studio Paint and Clip Studio Assets running on Linux, from the original project](assets/Screenshot_20260318_041049.png)
