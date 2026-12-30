@@ -1,0 +1,8 @@
+// Optional: include this file from your Niri configuration. Applies to new
+// windows only. Leave Save As, palettes and other dialogs free to float.
+window-rule {
+    // Wine localizes the suffix of virtual desktop titles.
+    match app-id=r#"(?i)^explorer\.exe$"# title="^CSP - "
+    match app-id=r#"(?i)^clipstudiopaint\.exe$"# title="^CLIP STUDIO PAINT$"
+    open-maximized true
+}

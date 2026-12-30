@@ -8,7 +8,7 @@ This is a community fork of [parka6060/CSPenguin-Installer](https://github.com/p
 
 [![Watch the tutorial](https://img.youtube.com/vi/iYhEm32Lr4Y/maxresdefault.jpg)](https://www.youtube.com/watch?v=iYhEm32Lr4Y)
 
-**CSPenguin-Installer** is an install script and patch set for CLIP STUDIO PAINT. It fixes the **asset store, login panels, file thumbnails, and timelapse/animation export** all while being very easy to install.
+**CSPenguin-Installer** sets up CLIP STUDIO PAINT on Linux with a bundled Wine runtime, desktop integration and patches for the asset store, login panels and video export. See [what we tested](docs/upstream-issues.md#what-we-checked-in-this-fork) for the current scope and limitations.
 
 The installer targets CSP 4.x and 5.x. Older versions in the menu are experimental.
 
@@ -59,6 +59,8 @@ curl -fsSL https://raw.githubusercontent.com/willyouallow/CSPenguin-Installer/fi
 
 This requires Wine and CSP to already be installed. The update preserves an existing `dxvk.conf` and the current pre-warm opt-in. It repairs missing `.clip` preview registration and restores matching runtime patches. Changed launchers are backed up as `~/.local/share/cspenguin/*.sh.bak.*`. Reapply any custom launcher edits you still need.
 
+Wine 11.4 archives and downloaded or cached CSPenguin binaries, patches and fonts are checked against pinned SHA-256 hashes before use. Files supplied directly in a local checkout can be custom builds. This check does not cover every third-party installer or Winetricks download.
+
 ### Opening .clip files with xdg-open
 
 Some desktops, including Niri, use `file` for MIME detection when `mimetype` is missing. If `xdg-mime query filetype drawing.clip` returns `application/octet-stream` while your file manager recognises the drawing, run `./install.sh --update --file-magic`. This optional flag links `~/.magic` to a rule for the `CSFCHUNK` header. It leaves existing user rules alone. The uninstaller removes only the link to CSPenguin's rule.
@@ -80,7 +82,15 @@ curl -fsSL https://raw.githubusercontent.com/willyouallow/CSPenguin-Installer/fi
 ```
 
 
-## Updating KWin Rules
+## Windows and menus
+
+Use **Configure Wine for Paint** in the application shortcut menu or run `~/.local/share/cspenguin/csp-launch.sh --winecfg`. This opens the bundled Wine configuration for the Paint prefix, including Graphics and DPI settings.
+
+If a tiling compositor splits Paint and its popups into separate tiles, try **Graphics → Emulate a virtual desktop** in that configuration. Close Paint and CLIP STUDIO before switching. Wine then manages the menus and dialogs inside one window. With a Wine virtual desktop and Python Xlib installed (`python3-xlib` on Fedora/Debian or `python-xlib` on Arch), the launcher restores covered Paint dialogs above their parent without clicking or selecting anything. To disable the launcher's window workarounds for one run, set `CSP_WINDOW_FIXES=0`.
+
+**Niri:** [docs/niri.kdl](docs/niri.kdl) is an optional rule for opening Paint or a virtual desktop named `CSP` at full column width. Copy the rule into your Niri configuration, validate it with `niri validate` and reopen Paint. The installer leaves compositor configuration alone outside KDE. Other tiling compositors can match `explorer.exe` and the title prefix `CSP - ` for that desktop. Avoid forcing every `clipstudiopaint.exe` window to maximize: dialogs share that class.
+
+### Updating KWin Rules
 
 If you're on KDE and the window rules aren't working properly (subwindows/menus appearing behind CSP), or you're not a fan of the main CSP window being forced underneath everything, you can update the KDE Window rules:
 
@@ -103,7 +113,17 @@ This will migrate any old rules previous versions created and apply the current 
 9. `.clip` file thumbnails via a native thumbnailer binary (must be enabled in your file manager — on Dolphin/KDE: _Configure Dolphin → Interface → Previews_ → tick "Clip Studio Paint File", then restart Dolphin)
 10. `.clip` file association so double-clicking opens CSP
 11. KDE window rules (KDE only) so ribbon bar dropdowns appear on top of CSP instead of behind it. If this doesn't apply properly you can right click your CSP icon in your taskbar or set up window rules yourself!
-12. An optional wineserver service that preloads material databases at login. The launcher skips the library scan when opening a drawing.
+12. An optional wineserver service that warms brush data at login. The launcher skips the library scan when opening a drawing.
+
+## Startup and brushes
+
+**If switching from the eraser back to a brush feels slow:** choose the brush, then switch the **Tool Group** dock to **Brush Size** or **Tool Settings** while drawing. You can also collapse just that dock with its double arrow. Keep using `E` and `B` to switch tools. Return to **Tool Group** to pick another brush. This avoids redrawing the list on each switch and keeps your brushes intact. [Test results and limitations](docs/upstream-issues.md#performance-measurements)
+
+The optional user service starts Wine's server first, then reads up to 8 MiB each from at most eight tool, preset, catalog and cache files. It checks `AppData/Roaming/CELSYSUserData/CELSYS` first, falling back to older locations without walking the material library. This warms Linux's file cache. Paint still builds its own brush previews. For large groups, try **Tool Group menu → View → Text** to skip stroke previews; switch back to **Stroke** for the original view.
+
+Wine 11.4 uses NTSync automatically when supported. `./debug.sh` reports whether `/dev/ntsync` is available and checks whether the running CSPenguin service has the device open. Wine can also run without it. The installer leaves system and user file descriptor limits unchanged.
+
+The desktop shortcut accepts multiple drawings in one launch. When a drawing has an absolute path and the prefix uses the default C: and Z: drives, the launcher converts the path without starting `winepath`. Relative paths, prefix files and custom drive mappings use the bundled `winepath`.
 
 > **Note:** `.clip` file thumbnails need to be **enabled in your file manager's preview settings** — on Dolphin/KDE, open _Configure Dolphin → Interface → Previews_ and tick the "Clip Studio Paint File" entry (after running the installer, restart your file manager).
 
@@ -122,18 +142,20 @@ Find the installed version with `ls ~/.local/share/cspenguin/wine-*/`.
 
 ## Known issues
 
-- Timelapse should work 100%, but animation export at non-default framerates could break encoding; not thoroughly tested.
+- Timelapse and animation export depend on the Wine patches and GStreamer plugins. Non-default framerates may cause encoding problems.
 - Wine updates require an exact matching timelapse patch set; newer upstream Wine releases are not selected automatically.
 - The installer can take a while, especially if downloading dotnet files.
 - If WebView2 takes longer than three minutes, the installer checks for a registered runtime and warns if it is missing. The login and store panels require WebView2.
 
 ## Support
 
-Before opening an issue, please search the existing issues and run debug.sh. Include its output along with your distribution, desktop environment, GPU, and what you were doing when the problem occurred.
+Before opening an issue, please search the existing issues and run `./debug.sh`. Include its output along with your distribution, desktop environment, GPU, and what you were doing when the problem occurred. The [upstream issue index](docs/upstream-issues.md) groups reports by symptom and distinguishes upstream status from tests in this fork.
 
 ## Testing
 
-Run `bash tests/regression.sh` from the checkout. The offline tests use a temporary home and stand-ins for Wine, system services, downloads and X11. Python 3 enables the interactive installation tests via a pseudo-terminal. Testing CSP itself requires a separate installation.
+Run `bash tests/regression.sh` and `bash tests/runtime-deps.sh` from the checkout. The offline tests use a temporary home and stand-ins for Wine, system services, downloads and X11. Python 3 enables the interactive installation tests via a pseudo-terminal. Testing CSP itself requires a separate installation.
+
+Run `python3 -I tests/dialogs.py` to test modal stacking in a private Weston/Xwayland session. It uses Bubblewrap and Python Xlib, and skips if unavailable.
 
 Run `python3 tests/thumbnailer.py` to test the bundled Linux x86-64 thumbnailer with generated SQLite and PNG fixtures. To test a local build:
 

@@ -1,0 +1,117 @@
+# CSPenguin-Installer upstream issues
+
+Snapshot of the original tracker on **December 30, 2026**: **135 issues** (82 open, 53 closed) and 301 comments, excluding pull requests. Each issue appears once under its main symptom or request. **Open** and **Closed** are upstream states. Some closed reports describe workarounds or symptoms that went away without an explanation.
+
+## What we checked in this fork
+
+On Fedora 44 with an isolated Wine 11.4 environment, Weston, XWayland and llvmpipe software rendering:
+
+- **Fresh prefix:** reached the CSP 5.1.2 setup wizard. The check stopped there.
+- **Copy of an existing Paint EX 5.0.4 installation:** drew with a mouse, used Undo and Redo, worked with layers and saw rotated text on the canvas. The File menu opened in a Wine virtual desktop.
+- **Local files:** used Save As to create a `.clip` drawing, reopened the saved strokes and layers after restarting Paint, exported a 3840 × 2160 PNG and generated a thumbnail from the actual `.clip` file. A later save after adding text prompted for a license, so that edit was discarded.
+- **Brush settings:** duplicated a brush, renamed the copy and changed its size to 44.3 px. The new brush, its size and the palette view survived a normal exit and restart. Shutdown during a save and importing a new brush set remain untested.
+- **Nested Niri 26.04 and xwayland-satellite 0.8.3:** reproduced a dialog hidden behind Paint in a Wine virtual desktop. With the dialog helper, the grade chooser, Duplicate tool and Save As stayed above the main window even after raising it. In separate-window mode the main window filled the 1600 × 1000 output, the File menu opened and Save As floated with focus. Wine also created four untitled 1 × 1 windows in this mode. Leave those windows open.
+- **Desktop integration:** launched the bundled Wine configuration from the Paint launcher and opened a `.clip` file with Cyrillic letters, spaces and `&` through `xdg-open`. The resulting canvas showed both layers and strokes. Launching the generated desktop entry with two drawings via `gio launch` opened both tabs in a single Paint process.
+- **Runtime libraries:** isolated the Fedora library directories to simulate missing 32-bit dependencies and missing `libbz2.so.1.0` aliases. The installer identified the required packages and both FreeType builds loaded with local aliases.
+
+**Untested here:** tablet input, KDE, Linux Mint, hardware GPUs, file manager previews, sign-in, ASSETS, cloud sync and video export. An X11 clipboard read from the test session found no selection owner; cross-application clipboard support remains unconfirmed.
+
+## Performance measurements
+
+These are local observations on the system described above. Software rendering, the installed fonts, the selected tool group and CPU load all affect the timings.
+
+- **Eraser to brush:** in the Wine virtual desktop, alternated between the Tool Group and Brush Size tabs twice. Each run included seven `E` → `B` switches on the same canvas. The median delay from `B` to the toolbar icon changing was 207.8 and 209.4 ms with Tool Group visible, 79.9 and 76.8 ms with Brush Size visible. The Tool Group list was already in Text view. This measures UI response; pen latency remains untested.
+- **Separate-window mode:** repeated the same test with the dock visible (208.7 and 207.1 ms) and collapsed (83.3 and 83.2 ms). In single runs with another tab selected, the median was 78 ms for Brush Size and 107 ms for Tool Settings. The launcher leaves the workspace layout alone.
+- **File cache:** after evicting the pages of five test databases from the isolated copy, `fincore` showed 0 bytes resident after the old preload and about 3.9 MB after the new one. This measures cache coverage. Switching already-loaded tools did not require reopening those files.
+- **Preparing a file path:** with a running Wine server, the launcher took 119.84 ms with `winepath` and 2.15 ms with default drive mapping (medians of 12 runs each). Both produced the same Windows path. The timer stopped before launching Paint.
+- **Launching Paint:** in six interleaved runs with a 3840 × 2160 `.clip` in the virtual desktop, the median time to the canvas was 19.78 s with the launcher from `4fd412c` and 19.72 s with the changes. This includes a fixed delay for choosing the edition. The grade dialog was covered in all three baseline runs and visible in all three runs with the helper. The timing difference was smaller than the run-to-run variation.
+
+## What to test first
+
+1. **Protect existing work.** Use disposable copies. Compare drawings, brushes, settings, unrelated Wine prefixes and KWin rules before and after updates, interrupted installs and removal. Check downloaded files against trusted releases before running them.
+2. **Get to a usable canvas.** Finish setup on clean systems, then test an upgrade. Check both launchers, time the first and second launches, open a drawing, save a copy and reopen it. Repeat with a cloud download separately.
+3. **Test real desktops and devices.** Start with KDE Plasma and Mint Cinnamon. Try menus after restoring the window, reconnect a display, then alternate pen, touch and mouse. Test drawing and 3D layers on hardware GPUs.
+4. **Check connected and export workflows.** Test sign-in, an ASSETS download and a cloud round trip separately. Play back timelapse and animation exports at default and custom frame rates.
+
+## Installation safety and data retention
+
+- Unrelated KWin rules lost during uninstall: **Open** [#136](https://github.com/parka6060/CSPenguin-Installer/issues/136). Reported Wine version conflicts after enabling pre-warm and unexpected removal of another Wine installation: **Closed** [#128](https://github.com/parka6060/CSPenguin-Installer/issues/128).
+- Failed package transaction followed by loss of display output; cause unclear: **Open** [#47](https://github.com/parka6060/CSPenguin-Installer/issues/47).
+- Download checksum request: **Open** [#54](https://github.com/parka6060/CSPenguin-Installer/issues/54). Scanner alerts on graphics libraries, still unclassified: **Open** [#126](https://github.com/parka6060/CSPenguin-Installer/issues/126).
+- Brushes or workspace changes missing after restart: **Open** [#122](https://github.com/parka6060/CSPenguin-Installer/issues/122). Locating and restoring materials and settings: **Closed** [#89](https://github.com/parka6060/CSPenguin-Installer/issues/89).
+
+## Downloads and setup
+
+- Manual dependencies on NixOS: **Open** [#96](https://github.com/parka6060/CSPenguin-Installer/issues/96). Package hooks and Wine package conflicts: **Closed** [#3](https://github.com/parka6060/CSPenguin-Installer/issues/3), [#13](https://github.com/parka6060/CSPenguin-Installer/issues/13).
+- Wine or Winetricks download failures: **Open** [#23](https://github.com/parka6060/CSPenguin-Installer/issues/23) · **Closed** [#6](https://github.com/parka6060/CSPenguin-Installer/issues/6).
+- Downloads stopping before setup, including missing size headers and transfer errors: **Open** [#28](https://github.com/parka6060/CSPenguin-Installer/issues/28) · **Closed** [#12](https://github.com/parka6060/CSPenguin-Installer/issues/12), [#16](https://github.com/parka6060/CSPenguin-Installer/issues/16), [#52](https://github.com/parka6060/CSPenguin-Installer/issues/52).
+- Older installers failing by URL or from the download cache: **Open** [#37](https://github.com/parka6060/CSPenguin-Installer/issues/37), [#74](https://github.com/parka6060/CSPenguin-Installer/issues/74) · **Closed** [#57](https://github.com/parka6060/CSPenguin-Installer/issues/57). Some users got past setup with a local installer and still had launch problems.
+- Tiny, blank or unusable setup windows: **Open** [#27](https://github.com/parka6060/CSPenguin-Installer/issues/27), [#49](https://github.com/parka6060/CSPenguin-Installer/issues/49) · **Closed** [#25](https://github.com/parka6060/CSPenguin-Installer/issues/25). Check display scaling and font libraries separately.
+- WebView2 or CSP setup stalls, crashes or never appears: **Open** [#50](https://github.com/parka6060/CSPenguin-Installer/issues/50) · **Closed** [#40](https://github.com/parka6060/CSPenguin-Installer/issues/40), [#82](https://github.com/parka6060/CSPenguin-Installer/issues/82). WebView2 title only, no symptoms supplied: **Open** [#124](https://github.com/parka6060/CSPenguin-Installer/issues/124).
+
+## Wine prefix and runtime dependencies
+
+- Prefix initialization failures: **Open** [#38](https://github.com/parka6060/CSPenguin-Installer/issues/38), [#75](https://github.com/parka6060/CSPenguin-Installer/issues/75), [#121](https://github.com/parka6060/CSPenguin-Installer/issues/121) · **Closed** [#139](https://github.com/parka6060/CSPenguin-Installer/issues/139). Check for the 32-bit loader and libraries even on 64-bit systems.
+- Wine cannot load `kernel32.dll`: **Open** [#91](https://github.com/parka6060/CSPenguin-Installer/issues/91), [#123](https://github.com/parka6060/CSPenguin-Installer/issues/123). The latter has an empty description; comments identify the prefix step and suggest checking which Wine starts it.
+- Missing build or extraction tools, including `cabextract` and `zstd`: **Open** [#35](https://github.com/parka6060/CSPenguin-Installer/issues/35) · **Closed** [#1](https://github.com/parka6060/CSPenguin-Installer/issues/1), [#22](https://github.com/parka6060/CSPenguin-Installer/issues/22), [#66](https://github.com/parka6060/CSPenguin-Installer/issues/66), [#69](https://github.com/parka6060/CSPenguin-Installer/issues/69).
+- Visual C++ runtime failures, including exits with status 130: **Open** [#68](https://github.com/parka6060/CSPenguin-Installer/issues/68), [#100](https://github.com/parka6060/CSPenguin-Installer/issues/100) · **Closed** [#33](https://github.com/parka6060/CSPenguin-Installer/issues/33), [#51](https://github.com/parka6060/CSPenguin-Installer/issues/51), [#62](https://github.com/parka6060/CSPenguin-Installer/issues/62).
+- DXVK download failure: **Open** [#78](https://github.com/parka6060/CSPenguin-Installer/issues/78). Other runtime step failures with limited detail: **Closed** [#24](https://github.com/parka6060/CSPenguin-Installer/issues/24), [#102](https://github.com/parka6060/CSPenguin-Installer/issues/102).
+- Finding the right `winecfg`, applying DPI and drive changes: **Open** [#53](https://github.com/parka6060/CSPenguin-Installer/issues/53) · **Closed** [#20](https://github.com/parka6060/CSPenguin-Installer/issues/20), [#103](https://github.com/parka6060/CSPenguin-Installer/issues/103).
+
+## Startup and shutdown
+
+- No window or a very long wait: **Open** [#36](https://github.com/parka6060/CSPenguin-Installer/issues/36), [#45](https://github.com/parka6060/CSPenguin-Installer/issues/45), [#60](https://github.com/parka6060/CSPenguin-Installer/issues/60) · **Closed** [#14](https://github.com/parka6060/CSPenguin-Installer/issues/14), [#93](https://github.com/parka6060/CSPenguin-Installer/issues/93), [#130](https://github.com/parka6060/CSPenguin-Installer/issues/130), [#137](https://github.com/parka6060/CSPenguin-Installer/issues/137). Some windows eventually appeared. Compare font sets, caches and XWayland availability before attributing a delay to graphics initialization.
+- Launch exits, blank windows or CLIP STUDIO opens but Paint does not: **Open** [#30](https://github.com/parka6060/CSPenguin-Installer/issues/30), [#88](https://github.com/parka6060/CSPenguin-Installer/issues/88) · **Closed** [#9](https://github.com/parka6060/CSPenguin-Installer/issues/9), [#48](https://github.com/parka6060/CSPenguin-Installer/issues/48), [#67](https://github.com/parka6060/CSPenguin-Installer/issues/67).
+- Blocking operating system warning after reboot: **Open** [#120](https://github.com/parka6060/CSPenguin-Installer/issues/120).
+- Pre-warm service setup or restart failures: **Closed** [#10](https://github.com/parka6060/CSPenguin-Installer/issues/10), [#94](https://github.com/parka6060/CSPenguin-Installer/issues/94). Background updater still running after exit: **Open** [#85](https://github.com/parka6060/CSPenguin-Installer/issues/85).
+
+## Windows, menus and displays
+
+- Missing dropdowns, menus closing immediately or a white canvas behind them: **Open** [#17](https://github.com/parka6060/CSPenguin-Installer/issues/17), [#29](https://github.com/parka6060/CSPenguin-Installer/issues/29), [#106](https://github.com/parka6060/CSPenguin-Installer/issues/106) · **Closed** [#2](https://github.com/parka6060/CSPenguin-Installer/issues/2).
+- Paint stays behind other windows: **Open** [#21](https://github.com/parka6060/CSPenguin-Installer/issues/21), [#64](https://github.com/parka6060/CSPenguin-Installer/issues/64) · **Closed** [#77](https://github.com/parka6060/CSPenguin-Installer/issues/77). Test main window focus and popup visibility together when changing KWin rules.
+- Blank helper windows or extra taskbar entries after restore: **Open** [#59](https://github.com/parka6060/CSPenguin-Installer/issues/59), [#84](https://github.com/parka6060/CSPenguin-Installer/issues/84). Users report that closing these can disable dialogs.
+- Gaps, clipping or the wrong height when maximized: **Open** [#43](https://github.com/parka6060/CSPenguin-Installer/issues/43), [#63](https://github.com/parka6060/CSPenguin-Installer/issues/63), [#107](https://github.com/parka6060/CSPenguin-Installer/issues/107), [#111](https://github.com/parka6060/CSPenguin-Installer/issues/111).
+- Floating palettes that cannot be moved or command bar actions switching displays: **Open** [#76](https://github.com/parka6060/CSPenguin-Installer/issues/76), [#117](https://github.com/parka6060/CSPenguin-Installer/issues/117).
+- Lost clicks or shifted coordinates after unlocking, sleep or a display change: **Open** [#90](https://github.com/parka6060/CSPenguin-Installer/issues/90), [#140](https://github.com/parka6060/CSPenguin-Installer/issues/140) · **Closed** [#72](https://github.com/parka6060/CSPenguin-Installer/issues/72) (stylus scaling across monitors).
+
+## Pen, touch and mouse
+
+- Tablet detection, Wintab and missing pressure: **Open** [#71](https://github.com/parka6060/CSPenguin-Installer/issues/71), [#129](https://github.com/parka6060/CSPenguin-Installer/issues/129) · **Closed** [#4](https://github.com/parka6060/CSPenguin-Installer/issues/4), [#8](https://github.com/parka6060/CSPenguin-Installer/issues/8), [#11](https://github.com/parka6060/CSPenguin-Installer/issues/11), [#15](https://github.com/parka6060/CSPenguin-Installer/issues/15).
+- Pressure depends on launch order or a second start: **Open** [#87](https://github.com/parka6060/CSPenguin-Installer/issues/87), [#97](https://github.com/parka6060/CSPenguin-Installer/issues/97). Compare direct Paint launch with opening CLIP STUDIO first.
+- Canvas freezes with a pen, misses transform clicks or stops accepting the mouse: **Open** [#70](https://github.com/parka6060/CSPenguin-Installer/issues/70), [#101](https://github.com/parka6060/CSPenguin-Installer/issues/101), [#114](https://github.com/parka6060/CSPenguin-Installer/issues/114).
+- Stroke stabilization, gaps and lasso fill lag at corners: **Open** [#113](https://github.com/parka6060/CSPenguin-Installer/issues/113), [#134](https://github.com/parka6060/CSPenguin-Installer/issues/134).
+- Pen barrel rotation: **Open** [#125](https://github.com/parka6060/CSPenguin-Installer/issues/125). Two-finger panning and distinguishing pen from touch: **Open** [#135](https://github.com/parka6060/CSPenguin-Installer/issues/135). Check pan, zoom and rotation independently.
+
+## Fonts, drawing and performance
+
+- Missing interface text or CJK glyphs in brush names: **Open** [#99](https://github.com/parka6060/CSPenguin-Installer/issues/99), [#118](https://github.com/parka6060/CSPenguin-Installer/issues/118) · **Closed** [#5](https://github.com/parka6060/CSPenguin-Installer/issues/5). Check both 32-bit and 64-bit FreeType dependencies.
+- Rotated or circular text disappearing: **Closed** [#34](https://github.com/parka6060/CSPenguin-Installer/issues/34), [#46](https://github.com/parka6060/CSPenguin-Installer/issues/46). One user confirmed that both rendered after an update. Circular text still needs testing in this fork.
+- Invisible Smart Shape controls in CSP 5: **Open** [#26](https://github.com/parka6060/CSPenguin-Installer/issues/26), [#112](https://github.com/parka6060/CSPenguin-Installer/issues/112).
+- Flicker, blank canvases or crashes while editing 3D layers: **Closed** [#41](https://github.com/parka6060/CSPenguin-Installer/issues/41), [#44](https://github.com/parka6060/CSPenguin-Installer/issues/44).
+- Idle CPU use and drawing stutter: **Open** [#58](https://github.com/parka6060/CSPenguin-Installer/issues/58). Brush list loading and eraser-to-brush lag: **Open** [#86](https://github.com/parka6060/CSPenguin-Installer/issues/86), [#110](https://github.com/parka6060/CSPenguin-Installer/issues/110).
+
+## Files and desktop integration
+
+- Save As, Save Duplicate or export fails for cloud downloads: **Open** [#80](https://github.com/parka6060/CSPenguin-Installer/issues/80). The reporter said saving worked after a fresh install from an upstream test branch. Existing downloads and upgrades still need testing. Similar file dialog trouble without a stated cloud connection: **Closed** [#92](https://github.com/parka6060/CSPenguin-Installer/issues/92).
+- Missing `.clip` previews in Nemo: **Open** [#138](https://github.com/parka6060/CSPenguin-Installer/issues/138). Missing previews in Dolphin: **Closed** [#81](https://github.com/parka6060/CSPenguin-Installer/issues/81).
+- Missing desktop entry directory or application icon: **Closed** [#7](https://github.com/parka6060/CSPenguin-Installer/issues/7), [#39](https://github.com/parka6060/CSPenguin-Installer/issues/39).
+- Copying images from Paint into another app: **Open** [#42](https://github.com/parka6060/CSPenguin-Installer/issues/42). Screen sharing client crashes while Paint keeps running: **Open** [#108](https://github.com/parka6060/CSPenguin-Installer/issues/108).
+
+## Sign-in, ASSETS and cloud
+
+- Google sign-in (title only): **Open** [#116](https://github.com/parka6060/CSPenguin-Installer/issues/116). Account and license dialog sign-in problems: **Closed** [#61](https://github.com/parka6060/CSPenguin-Installer/issues/61), [#79](https://github.com/parka6060/CSPenguin-Installer/issues/79).
+- Repeated sign-in prompts on cloud access: **Open** [#98](https://github.com/parka6060/CSPenguin-Installer/issues/98). Missing launcher elements in version 2: **Open** [#109](https://github.com/parka6060/CSPenguin-Installer/issues/109).
+- Browser handoff and in-app ASSETS download buttons: **Open** [#55](https://github.com/parka6060/CSPenguin-Installer/issues/55), [#56](https://github.com/parka6060/CSPenguin-Installer/issues/56). Check that the material actually arrives in Paint.
+- Cloud backup, missing materials, screen color picker and communication between the two apps: **Open** [#104](https://github.com/parka6060/CSPenguin-Installer/issues/104). The reporter still saw the communication problem after the material and picker issues cleared.
+
+## Animation, video and color
+
+- Unplayable MP4 files or stalled timelapse export: **Open** [#18](https://github.com/parka6060/CSPenguin-Installer/issues/18) · **Closed** [#32](https://github.com/parka6060/CSPenguin-Installer/issues/32). Visible compression artifacts: **Open** [#65](https://github.com/parka6060/CSPenguin-Installer/issues/65).
+- Timeline fails to update and export crashes: **Open** [#83](https://github.com/parka6060/CSPenguin-Installer/issues/83).
+- Canvas color profiles and missing export dialog: **Closed** [#132](https://github.com/parka6060/CSPenguin-Installer/issues/132). The reporter found the profile setting; the dialog question remained.
+
+## Compatibility and project requests
+
+- CSP 4.0.3 compatibility: **Open** [#19](https://github.com/parka6060/CSPenguin-Installer/issues/19). Users reported success with that release. This fork targets 4.x and 5.x; earlier versions are experimental.
+- XDG prefix location, parallel installs and custom directories: **Open** [#105](https://github.com/parka6060/CSPenguin-Installer/issues/105), [#115](https://github.com/parka6060/CSPenguin-Installer/issues/115). Bottles integration: **Open** [#119](https://github.com/parka6060/CSPenguin-Installer/issues/119).
+- Project license discussion: **Open** [#95](https://github.com/parka6060/CSPenguin-Installer/issues/95).
