@@ -10,11 +10,15 @@ path = "main.rs"
 [dependencies]
 memmap2 = "0.9"
 memchr = "2"
-rusqlite = { version = "0.44", features = ["bundled", "serialize"] }
+rusqlite = { version = "0.44", features = ["bundled", "blob"] }
 png = "0.17"
 
 [profile.release]
 strip = true
-opt-level = "z"
+opt-level = 2
 lto = true
 codegen-units = 1
+
+# Keep bundled SQLite compact; spend the extra code size on PNG processing.
+[profile.release.package.libsqlite3-sys]
+opt-level = "z"
