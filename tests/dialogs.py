@@ -81,6 +81,19 @@ def probe():
         nested = window(owner=modal)
         main.configure(stack_mode=X.Above)
         expect_stack([tool, orphan, foreign, main, modal, nested])
+        # Queue a drag followed by a restack in one server grab. Windows can
+        # disappear or be remapped before the observer reads their properties.
+        d.grab_server()
+        for x in range(250):
+            nested.configure(x=x)
+        transient = window(owner=main)
+        transient.destroy()
+        nested.unmap()
+        nested.map()
+        main.configure(stack_mode=X.Above)
+        d.ungrab_server()
+        d.sync()
+        expect_stack([tool, orphan, foreign, main, modal, nested])
         nested.unmap()
         main.configure(stack_mode=X.Above)
         expect_stack([tool, orphan, foreign, nested, main, modal])

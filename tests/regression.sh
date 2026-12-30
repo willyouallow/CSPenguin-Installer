@@ -25,6 +25,7 @@ if [[ ${0##*/} == wget && -n ${TEST_ASSET_URL:-} && $2 == -O && $4 == "$TEST_ASS
     exec cp -- "$TEST_ASSET_BODY" "$3"
 fi
 case ${0##*/} in
+    systemctl) if [[ $2 == show ]]; then echo "${NEED_RELOAD:-yes}"; fi ;;
     wget|sudo|curl|wine|wineserver|winetricks|gst-inspect-1.0) exit 1 ;;
 esac
 EOF
@@ -54,7 +55,13 @@ for lib in lib32 lib64; do echo kept > "$ft/$lib/libfreetype.so.6"; done
 cat > "$runtime/bin/wine" <<'EOF'
 #!/bin/bash
 echo "wine $*" >> "$CALLS"
+if [[ $1 == regedit ]]; then
+    [[ $* == 'regedit /S -' ]] || exit 98
+    cat > "$HOME/import.reg"
+    exit "${IMPORT_STATUS:-0}"
+fi
 if [[ $1 == *CLIPStudioPaint.exe ]]; then
+    printf '%s' "${WINEDLLOVERRIDES:-}" > "$HOME/overrides"
     [[ $LD_LIBRARY_PATH != *: && $WINEDLLPATH != *: ]] || exit 97
     printf '%s\n' "$#" "${@:2}" > "$HOME/args"
     if [[ ${WAIT_HELPER:-0} == 1 ]]; then
@@ -92,7 +99,19 @@ cp "$tmp/bin/wineserver" "$runtime/bin/wineserver"
 cat > "$runtime/bin/winepath" <<'EOF'
 #!/bin/bash
 echo "winepath $*" >> "$CALLS"
-echo "Z:$2"
+[[ $1 == --windows && $2 == -0 && $3 == -- ]] || exit 98
+shift 3
+case ${CONVERT_FAIL:-} in
+    missing) shift ;;
+    empty) printf '\0'; shift ;;
+esac
+for path in "$@"; do
+    if [[ $path == /* && ! -L $WINEPREFIX/dosdevices/d: && -L $WINEPREFIX/dosdevices/z: ]]; then
+        path=${path//\//\\}
+    fi
+    printf 'Z:%s\0' "$path"
+done
+if [[ ${CONVERT_FAIL:-} == status ]]; then exit 18; fi
 EOF
 chmod +x "$runtime/bin/"*
 install -m755 patches/thumbnailer/clip-thumbnailer "$HOME/.local/bin/clip-thumbnailer"
@@ -132,6 +151,16 @@ mv "$tmp/server" "$runtime/bin/wineserver"
 echo 'ok: corrupt and incomplete Wine archives leave the previous runtime in place'
 
 ./install.sh --update > "$tmp/update"
+[[ $(grep -c '^wine ' "$CALLS") == 1 ]]
+grep -Fxq 'REGEDIT4' "$HOME/import.reg"
+grep -Fxq '"mfplat"="native,builtin"' "$HOME/import.reg"
+grep -Fxq '"dcomp"="native,builtin"' "$HOME/import.reg"
+grep -Fxq '"Meiryo"="WenQuanYi Micro Hei"' "$HOME/import.reg"
+[[ $(grep -c '^"Start"=dword:00000004$' "$HOME/import.reg") == 2 ]]
+if grep -Eq '^"(concrt140|Version)"=' "$HOME/import.reg"; then exit 1; fi
+if IMPORT_STATUS=3 ./install.sh -u > "$tmp/failed-import"; then exit 1; fi
+grep -q 'could not apply Wine registry settings' "$tmp/failed-import"
+echo 'ok: update imports registry settings once and reports import failures'
 grep -q 'custom launcher' "$launcher"/csp-launch.sh.bak.*
 [[ -s "$XDG_DATA_HOME/mime/packages/clip.xml" && -s "$XDG_DATA_HOME/thumbnailers/clip.thumbnailer" ]]
 [[ -e "$XDG_CACHE_HOME/csp-install/unrelated.part" && $(<"$WINEPREFIX/dxvk.conf") == custom ]]
@@ -181,6 +210,35 @@ if grep -Eq '^(fc-cache|sudo|wineserver) ' "$CALLS"; then exit 1; fi
 backups=("$launcher"/csp-launch.sh.bak.*)
 [[ ${#backups[@]} == 1 ]]
 echo 'ok: update repairs patches and previews, preserves configuration and skips repeated font caching'
+
+icons="$XDG_DATA_HOME/icons/hicolor"
+entries="$XDG_DATA_HOME/applications"
+mkdir -p "$icons/512x512/apps"
+printf '\211PNG\r\n\032\n\0\0\0\rIHDR\0\0\0\1\0\0\0\1\010\006\0\0\0' > "$icons/512x512/apps/clipstudio.png"
+: > "$CALLS"
+./install.sh -u > "$tmp/update"
+cmp "$icons/512x512/apps/clipstudio.png" "$icons/512x512/apps/clipstudiopaint.png"
+if grep -q '^wget ' "$CALLS"; then exit 1; fi
+printf 'application/x-clip=other.desktop;clipstudiopaint.desktop;\n' > "$entries/mimeinfo.cache"
+echo clipstudiopaint > "$icons/icon-theme.cache"
+echo application/x-clip > "$XDG_DATA_HOME/mime/mime.cache"
+templates=("$entries/clipstudiopaint.desktop" "$entries/clipstudio.desktop" "$unit" "$launcher/csp-launch.sh")
+before=$(stat -c '%i:%y' "${templates[@]}")
+: > "$CALLS"
+NEED_RELOAD=no ./install.sh -u > "$tmp/update"
+[[ $before == "$(stat -c '%i:%y' "${templates[@]}")" ]]
+grep -Fxq 'systemctl --user start csp-wineserver.service' "$CALLS"
+if grep -q 'daemon-reload' "$CALLS"; then exit 1; fi
+if grep -Eq '^(update-desktop-database|gtk-update-icon-cache|update-mime-database|wget) ' "$CALLS"; then exit 1; fi
+echo damaged > "$entries/mimeinfo.cache"
+echo damaged > "$icons/icon-theme.cache"
+echo damaged > "$XDG_DATA_HOME/mime/mime.cache"
+chmod a-x "$entries/clipstudiopaint.desktop"
+./install.sh -u > "$tmp/update"
+[[ -x $entries/clipstudiopaint.desktop ]]
+grep -Fxq 'systemctl --user daemon-reload' "$CALLS"
+for cmd in update-desktop-database gtk-update-icon-cache update-mime-database; do grep -q "^$cmd " "$CALLS"; done
+echo 'ok: unchanged templates and caches stay put; missing icons, modes and cache entries are repaired'
 
 # Standalone (curl | bash) updates must verify even a complete cache.
 cache="$XDG_CACHE_HOME/csp-install"
@@ -267,22 +325,46 @@ CSP_WINDOW_FIXES=0 "$launcher/csp-launch.sh" "$file"
 if grep -Eq '^(winepath|xprop) ' "$CALLS"; then exit 1; fi
 : > "$CALLS"
 other="$HOME/100% #2.clip"
-DISPLAY='' "$launcher/csp-launch.sh" "$file" "relative drawing.clip" "$other"
-diff -u <(printf '%s\n' 4 "Z:${file//\//\\}" 'Z:relative drawing.clip' "Z:${other//\//\\}") "$HOME/args"
-[[ $(grep -c '^wine ' "$CALLS") == 1 && $(grep -c '^winepath ' "$CALLS") == 1 ]]
+mkdir "$HOME/drawing folder"
+ln -s "$HOME/drawing folder" "$HOME/shortcut"
+relative="$HOME/drawing folder/relative drawing.clip"
+(cd "$HOME/shortcut" && DISPLAY='' "$launcher/csp-launch.sh" "$file" "./relative drawing.clip" "$other")
+diff -u <(printf '%s\n' 4 "Z:${file//\//\\}" "Z:${relative//\//\\}" "Z:${other//\//\\}") "$HOME/args"
+[[ $(grep -c '^wine ' "$CALLS") == 1 ]]
+if grep -q '^winepath ' "$CALLS"; then exit 1; fi
 echo 'ok: a mixed file selection reaches one Paint process with separate arguments'
 ln -s "$HOME" "$WINEPREFIX/dosdevices/d:"
 DISPLAY='' "$launcher/csp-launch.sh" "$file"
-grep -Fxq "winepath --windows $file" "$CALLS"
+grep -Fxq "winepath --windows -0 -- $file" "$CALLS"
+: > "$CALLS"
+DISPLAY='' "$launcher/csp-launch.sh" "$file" '-dash.clip' $'line\nbreak.clip' "$other"
+diff -u <(printf '%s\n' 5 "Z:$file" 'Z:-dash.clip' $'Z:line\nbreak.clip' "Z:$other") "$HOME/args"
+[[ $(grep -c '^winepath ' "$CALLS") == 1 ]]
+for fail in missing empty status; do
+    : > "$CALLS"
+    if DISPLAY='' CONVERT_FAIL=$fail "$launcher/csp-launch.sh" "$file" "$other"; then exit 1; fi
+    if grep -q '^wine ' "$CALLS"; then exit 1; fi
+done
+echo 'ok: remapped selections use one converter and never open a partial result'
 rm "$WINEPREFIX/dosdevices/d:"
 DISPLAY='' "$launcher/csp-launch.sh" "$WINEPREFIX/drive_c/test.clip"
-grep -Fxq "winepath --windows $WINEPREFIX/drive_c/test.clip" "$CALLS"
-DISPLAY='' "$launcher/csp-launch.sh" 'relative.clip'
-grep -Fxq 'winepath --windows relative.clip' "$CALLS"
+grep -Fxq "winepath --windows -0 -- $WINEPREFIX/drive_c/test.clip" "$CALLS"
+DISPLAY='' "$launcher/csp-launch.sh" '../relative.clip'
+grep -Fxq 'winepath --windows -0 -- ../relative.clip' "$CALLS"
 "$launcher/csp-launch.sh" --winecfg
 grep -Fxq 'wine winecfg.exe' "$CALLS"
 grep -Fq "Exec=\"$launcher/csp-launch.sh\" --winecfg" "$XDG_DATA_HOME/applications/clipstudiopaint.desktop"
 echo 'ok: default Wine drives skip winepath; remapped drives, relative paths and winecfg use the bundle'
+
+grep -Fq "Exec=\"$launcher/csp-launch.sh\" --wined3d" "$entries/clipstudiopaint.desktop"
+WINEDLLOVERRIDES='example=n' DISPLAY='' "$launcher/csp-launch.sh" --wined3d "$file" "$other"
+[[ $(<"$HOME/overrides") == 'dxgi,d3d11,d3d10core=b;example=n' ]]
+diff -u <(printf '%s\n' 3 "Z:${file//\//\\}" "Z:${other//\//\\}") "$HOME/args"
+CSP_RENDERER=wined3d WINEDLLOVERRIDES='' DISPLAY='' "$launcher/csp-launch.sh"
+[[ $(<"$HOME/overrides") == 'dxgi,d3d11,d3d10core=b' ]]
+WINEDLLOVERRIDES='example=n' DISPLAY='' "$launcher/csp-launch.sh"
+[[ $(<"$HOME/overrides") == 'example=n' ]]
+echo 'ok: WineD3D is opt-in, keeps unrelated overrides and passes drawings through'
 
 if command -v python3 >/dev/null; then
     printf '%s\n' '[Software\\Wine\\Explorer] 123' '"Desktop"="CSP"' > "$WINEPREFIX/user.reg"
@@ -357,7 +439,8 @@ if command -v python3 >/dev/null; then
 #!/bin/bash
 echo "${WINEDLLOVERRIDES:-} $*" >> "$CALLS"
 case "$1" in
-    wineboot.exe) exit "${BOOT_CODE:-0}" ;;
+    wineboot.exe) if [[ -n ${BOOT_DELAY:-} ]]; then sleep "$BOOT_DELAY"; fi; exit "${BOOT_CODE:-0}" ;;
+    regedit) cat >> "$HOME/full.reg" ;;
     *MicrosoftEdgeWebView2RuntimeInstallerX64.exe)
         dest="$WINEPREFIX/drive_c/Program Files (x86)/Microsoft/EdgeWebView/Application/1.2.3.4"
         mkdir -p "$dest"
@@ -387,11 +470,12 @@ while True:
 raise SystemExit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
 PY
     }
-    for mode in normal verbose; do
-        args=()
+    for mode in normal delayed verbose; do
+        args=() delay=''
+        if [[ $mode == delayed ]]; then delay=0.25; fi
         if [[ $mode == verbose ]]; then args=('' --verbose); fi
         status=0
-        BOOT_CODE=53 run_setup "${args[@]}" || status=$?
+        BOOT_DELAY=$delay BOOT_CODE=53 run_setup "${args[@]}" || status=$?
         [[ $status == 1 ]]
         grep -Fxq 'mscoree,mshtml= wineboot.exe --init' "$CALLS"
         grep -Fq 'initialising prefix failed (exit 53)' "$tmp/boot"
@@ -401,6 +485,11 @@ PY
     personal="$XDG_DATA_HOME/applications/My CLIP STUDIO PAINT profile.desktop"
     echo custom > "$personal"
     (ulimit -Sn 1024; run_setup)
+    [[ $(grep -c '^REGEDIT4$' "$HOME/full.reg") == 2 ]]
+    grep -Fxq '"concrt140"="native,builtin"' "$HOME/full.reg"
+    grep -Fxq '"Version"="win10"' "$HOME/full.reg"
+    grep -Fxq '"Version"="win7"' "$HOME/full.reg"
+    [[ $(grep -c '^"Version"="win81"$' "$HOME/full.reg") == 2 ]]
     [[ ! -e "$HOME/.config/systemd/user.conf.d/cspenguin-limits.conf" ]]
     if grep -q 'limits.d/cspenguin.conf' "$CALLS"; then exit 1; fi
     grep -Fq 'MicrosoftEdgeWebView2RuntimeInstallerX64.exe /silent /install' "$CALLS"

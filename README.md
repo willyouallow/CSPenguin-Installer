@@ -117,13 +117,23 @@ This will migrate any old rules previous versions created and apply the current 
 
 ## Startup and brushes
 
+**High CPU usage with a canvas open:** close all Paint windows, then choose **Launch Paint with WineD3D** from the Paint shortcut's context menu. From a terminal, run:
+
+```bash
+~/.local/share/cspenguin/csp-launch.sh --wined3d
+```
+
+You can add drawing paths after `--wined3d`, or set `CSP_RENDERER=wined3d` for a launcher invocation. This uses Wine's built-in DXGI and Direct3D 11 libraries for that session. It leaves DXVK installed and preserves the prefix settings. To switch back, close Paint and launch it normally. A running Paint instance keeps its renderer when opening another drawing.
+
+On a software-rendered test desktop the median idle CPU usage of Paint dropped from 50% to 12.5% of one core. Launch times and brush switches were similar. Check your own GPU, especially when working with 3D layers; the regular shortcut still uses the existing graphics settings. [Measurements and limitations](docs/upstream-issues.md#performance-measurements)
+
 **If switching from the eraser back to a brush feels slow:** choose the brush, then switch the **Tool Group** dock to **Brush Size** or **Tool Settings** while drawing. You can also collapse just that dock with its double arrow. Keep using `E` and `B` to switch tools. Return to **Tool Group** to pick another brush. This avoids redrawing the list on each switch and keeps your brushes intact. [Test results and limitations](docs/upstream-issues.md#performance-measurements)
 
 The optional user service starts Wine's server first, then reads up to 8 MiB each from at most eight tool, preset, catalog and cache files. It checks `AppData/Roaming/CELSYSUserData/CELSYS` first, falling back to older locations without walking the material library. This warms Linux's file cache. Paint still builds its own brush previews. For large groups, try **Tool Group menu → View → Text** to skip stroke previews; switch back to **Stroke** for the original view.
 
 Wine 11.4 uses NTSync automatically when supported. `./debug.sh` reports whether `/dev/ntsync` is available and checks whether the running CSPenguin service has the device open. Wine can also run without it. The installer leaves system and user file descriptor limits unchanged.
 
-The desktop shortcut accepts multiple drawings in one launch. When a drawing has an absolute path and the prefix uses the default C: and Z: drives, the launcher converts the path without starting `winepath`. Relative paths, prefix files and custom drive mappings use the bundled `winepath`.
+The desktop shortcut accepts multiple drawings in one launch. With the standard C: and Z: drives, the launcher converts ordinary absolute and relative paths directly. Custom drives, paths inside the prefix and paths containing `..` use a single bundled `winepath` call for the whole selection.
 
 > **Note:** `.clip` file thumbnails need to be **enabled in your file manager's preview settings** — on Dolphin/KDE, open _Configure Dolphin → Interface → Previews_ and tick the "Clip Studio Paint File" entry (after running the installer, restart your file manager).
 

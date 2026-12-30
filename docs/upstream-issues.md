@@ -26,6 +26,26 @@ These are local observations on the system described above. Software rendering, 
 - **Preparing a file path:** with a running Wine server, the launcher took 119.84 ms with `winepath` and 2.15 ms with default drive mapping (medians of 12 runs each). Both produced the same Windows path. The timer stopped before launching Paint.
 - **Launching Paint:** in six interleaved runs with a 3840 × 2160 `.clip` in the virtual desktop, the median time to the canvas was 19.78 s with the launcher from `4fd412c` and 19.72 s with the changes. This includes a fixed delay for choosing the edition. The grade dialog was covered in all three baseline runs and visible in all three runs with the helper. The timing difference was smaller than the run-to-run variation.
 
+### Renderer and idle CPU
+
+With Paint EX 5.0.4, Wine 11.4, a 1600 × 1000 virtual desktop at 60 Hz and llvmpipe, `perf` samples showed one thread spending much of its time in DXGI and high-resolution clock calls. DXVK 3.1.1 also logged `DxgiOutput::WaitForVBlank: Inaccurate`. WineD3D can avoid this busy wait. The launcher offers it per session with `--wined3d`.
+
+Alternated DXVK and WineD3D three times each, opening the same 3840 × 2160 PNG. The measurements below are medians. The optional wineserver service was simulated by keeping the bundled server running in the sandbox.
+
+- **Idle CPU:** after the canvas appeared, waited 1.5 s, then sampled process CPU time over four seconds with the pointer stationary. Paint used 50.24% of one core with DXVK and 12.50% with WineD3D. The separate wineserver process used 9.50% with either renderer.
+- **Canvas visible:** 18.14 s and 18.08 s respectively, including the grade dialog. The difference falls within run-to-run variation.
+- **Eraser to brush, Tool Group visible:** 213 ms and 216 ms respectively. Each run included one warm-up and seven measured switches. Changing the visible palette tab had a much larger effect.
+- **Functional check:** drew a stroke, undid and redid it with WineD3D. Three PNGs supplied as a mix of absolute and relative paths opened in separate tabs. The Save As dialog remained visible after the main window was raised. Saved a `.clip` from Paint, then generated its preview. Hardware rendering, pen input and 3D layers still need testing.
+
+### Launcher, previews and updates
+
+Compared with `5381c8a` on the same machine:
+
+- **Path preparation:** one relative path took 119.86 → 2.61 ms, eight took 952.70 → 2.98 ms. One absolute path stayed near 2 ms. Medians of seven runs after a warm-up, comparing the resulting argument lists before starting Paint. For custom drives the launcher calls `winepath` once, preserving the order and boundaries of the selected files.
+- **Window events:** in a private Xwayland session, moved a nested dialog 250 times and raised its parent. Instrumenting the helper's stacking checks over three runs counted 262 window-tree queries per run before batching and 13–14 afterwards. The regression test also unmaps and remaps a dialog during the drag and checks focus and button events.
+- **CLIP thumbnails:** on the 3840 × 2160 drawing saved by Paint, the shipped binaries produced byte-identical 256 × 144 PNGs. Over 31 alternating runs on one CPU, median runtime fell from 13.76 to 4.91 ms and peak resident memory from 13.3 to 4.9 MiB. With a synthetic 4096 × 4096 RGB preview (13 runs), runtime fell from 331.6 to 51.5 ms and peak resident memory from 116.9 to 4.8 MiB. These timings include process startup and writing the output. The dimensions of a document and its embedded preview can differ substantially.
+- **Repeat `--update`:** 1.400 → 0.243 s (nine timed runs per version, warm local checkout and wineserver, no downloads, `systemctl` stubbed). The installer applies registry settings in a single import and skips redundant desktop cache refreshes. Changed DLL overrides, service values and font substitutions were checked with Wine's `reg query` on a disposable prefix.
+
 ## What to test first
 
 1. **Protect existing work.** Use disposable copies. Compare drawings, brushes, settings, unrelated Wine prefixes and KWin rules before and after updates, interrupted installs and removal. Check downloaded files against trusted releases before running them.

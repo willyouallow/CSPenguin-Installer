@@ -157,7 +157,7 @@ run() {
 }
 
 # Standalone installs must use the same patch set as this checkout.
-ASSET_REV=c2aeaabec75bfd7d05e0b07699ff6224ba71c3d3
+ASSET_REV=054667f2587c753cdad50d2e7f7837e6ba25c51b
 GH_RAW="https://raw.githubusercontent.com/$REPO/$ASSET_REV"
 
 # SHA-256 of the blobs at ASSET_REV. --update can also repair Wine 10.20.
@@ -165,7 +165,7 @@ declare -A ASSET_SHA256=(
     [patches/dcomp/dcomp.dll]=26a9da42f04c1bb122f024b89efbcc899c32e2681866887bd02571e1979daef4
     [patches/dcomp/libwinpthread-1.dll]=6d1cc25ce73fbc57c14abab949d4a76c6994335d7287caa2790488bef922d676
     [patches/fonts/wqy-microhei.ttc]=e4bca8df123ce01b104780f576ea1a58b9a5ff1662a91124b6d3180cb6c88212
-    [patches/thumbnailer/clip-thumbnailer]=bca4a1c02228ec6452d9c21265c2d1fa0d21e7079ce0e4dadd66abc7addcd521
+    [patches/thumbnailer/clip-thumbnailer]=283e153f6904153dec34a12c716a239375f39878c5ce1320b0529b9e153404d4
     [patches/x86_64-unix-wine11.4/winegstreamer.so]=429f33de256ede5d29724a3016f6ad88edebf6bc44706b0a028c932dc2cbd5ae
     [patches/x86_64-windows-wine11.4/mfplat.dll]=7a242feb8be929df835ba7b9d2f27072e9c2fb0d67a02f1e3708c4b960ad6f32
     [patches/x86_64-windows-wine11.4/mfreadwrite.dll]=aa1569aae6980c42ef5f890fa3400bd35f482c58003fdcf13601deec7cf9e5a3
@@ -194,14 +194,6 @@ fetch_asset() {
 
 # winetricks' cjkfonts pulls in a 112MB/28-face font (Source Han Sans >:C) that adds ~60s to every CSP startup. Swap it for something smaller to fix boot time. use --update to update your prefix.
 install_cjk_font_fix() {
-    local font_file="wqy-microhei.ttc"
-    local font_name="WenQuanYi Micro Hei"
-
-    if [[ $DRY_RUN -eq 1 ]]; then
-        ok "CJK font: $font_name (dry run)"
-        return
-    fi
-
     local font_src
     fetch_asset "patches/fonts/$font_file" font_src
     if [[ ! -f "$font_src" ]]; then
@@ -210,20 +202,28 @@ install_cjk_font_fix() {
     fi
 
     local fonts_dir="$WINEPREFIX/drive_c/windows/Fonts"
-    mkdir -p "$fonts_dir"
+    [[ -d $fonts_dir ]] || mkdir -p "$fonts_dir"
     local fonts_changed=0
     if ! cmp -s "$font_src" "$fonts_dir/$font_file"; then
         cp "$font_src" "$fonts_dir/$font_file"
         fonts_changed=1
     fi
-    [[ ! -f "$fonts_dir/sourcehansans.ttc" ]] || fonts_changed=1
-    rm -f "$fonts_dir/sourcehansans.ttc"
+    if [[ -e $fonts_dir/sourcehansans.ttc || -L $fonts_dir/sourcehansans.ttc ]]; then
+        rm -f "$fonts_dir/sourcehansans.ttc"
+        fonts_changed=1
+    fi
 
-    local temp_dir="$WINEPREFIX/drive_c/windows/Temp"
-    mkdir -p "$temp_dir"
-    local reg_unix="$temp_dir/cjk-font.reg"
-    cat > "$reg_unix" << REGEOF
-REGEDIT4
+    # Refresh Fontconfig's index only when the prefix font files changed.
+    if (( fonts_changed )) && command -v fc-cache &>/dev/null; then
+        info "pre-generating font cache..."
+        fc-cache -f "$fonts_dir" >> "$LOG_FILE" 2>&1 || true
+    fi
+    CJK_READY=1
+    ok "CJK font: $font_name"
+}
+
+_cjk_registry() {
+    cat << REGEOF
 
 [HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion\Fonts]
 "Source Han Sans SC ExtraLight (TrueType)"=-
@@ -333,17 +333,6 @@ REGEDIT4
 [HKEY_CURRENT_USER\Software\Wine\Fonts]
 "Cache"="600"
 REGEOF
-
-    run wine regedit /S 'C:\windows\Temp\cjk-font.reg'
-    rm -f "$reg_unix"
-
-    # Refresh Fontconfig's index only when the prefix font files changed.
-    if (( fonts_changed )) && command -v fc-cache &>/dev/null; then
-        info "pre-generating font cache..."
-        fc-cache -f "$fonts_dir" >> "$LOG_FILE" 2>&1 || true
-    fi
-
-    ok "CJK font: $font_name"
 }
 
 # ============================================================
@@ -396,22 +385,26 @@ wait_for() {
         ok "$msg (dry run)"
         return
     fi
-    if [[ $VERBOSE -eq 1 ]]; then
+    if [[ $VERBOSE -eq 1 || ! -t 1 ]]; then
         info "$msg"
         run "$@" || die "$msg failed (exit $?). See the log for details."
         ok "$msg"
         return
     fi
     local -a frames=('|' '/' '-' "\\")
-    local i=0
-    # Handle failure here instead of firing ERR in both the worker and parent.
-    (run "$@" || exit "$?") &
+    local i=0 fd status
+    # run redirects output to the log. EOF wakes the spinner immediately when
+    # the worker exits, without starting a sleep process on each frame.
+    exec {fd}< <(run "$@" </dev/null || exit "$?")
     local pid=$!
-    while kill -0 "$pid" 2>/dev/null; do
+    while :; do
         printf "\r  ${TEAL}│${RESET} ${TEAL}%s${RESET} %s  " "${frames[$((i % 4))]}" "$msg"
-        sleep 0.2
+        IFS= read -r -t 0.2 -u "$fd" _ && continue
+        status=$?
+        (( status > 128 )) || break
         i=$((i + 1))
     done
+    exec {fd}<&-
     wait "$pid" || die "$msg failed (exit $?). See the log for details."
     printf "\r"
     ok "$msg"
@@ -798,22 +791,28 @@ _bundle_freetype() {
 # ============================================================
 # write both launcher scripts (PAINT + STUDIO)
 # ============================================================
-_save_launcher() {
-    local dest="$1" tmp backup
-    tmp=$(mktemp "$dest.XXXXXX")
-    cat > "$tmp"
-    if [[ -f "$dest" ]]; then
-        if [[ -x "$dest" ]] && cmp -s "$tmp" "$dest"; then
-            rm -- "$tmp"
-            return
-        fi
+# Compare small generated files in memory. Keep mtimes stable for the desktop
+# caches and publish changes atomically. All templates end in a newline.
+_save_text() {
+    local dest="$1" mode="$2" body tmp backup
+    IFS= read -r -d '' body || :
+    [[ $body == *$'\n' ]] || die "incomplete template: $dest"
+    if [[ -f $dest && ! -L $dest ]] && cmp -s -- "$dest" - <<< "${body%$'\n'}"; then
+        if [[ $mode == 755 && ! -x $dest ]]; then chmod u+x -- "$dest"; fi
+        return 0
+    fi
+    if [[ ${3:-} == backup && -f $dest ]]; then
         backup=$(mktemp "$dest.bak.XXXXXX")
         cp -p "$dest" "$backup"
         info "previous launcher saved to $backup"
     fi
-    chmod 755 "$tmp"
-    mv -f "$tmp" "$dest"
+    tmp=$(mktemp "$dest.XXXXXX")
+    printf '%s' "$body" > "$tmp"
+    chmod "$mode" "$tmp"
+    mv -fT -- "$tmp" "$dest"
 }
+
+_save_launcher() { _save_text "$1" 755 backup; }
 
 # Wine virtual desktops manage their own child windows. The host compositor
 # cannot restack a modal dialog that Paint has covered with its main window.
@@ -856,42 +855,52 @@ def watch(desktop, pid):
     root.change_attributes(event_mask=0)
     main = None
     popups = set()
-    pending = list(desktop.query_tree().children)
+    pending = desktop.query_tree().children
     while True:
-        if pending:
-            w = pending.pop()
-        else:
-            event = d.next_event()
-            if event.type == X.DestroyNotify and event.window == main:
-                return
-            if event.type in (X.UnmapNotify, X.DestroyNotify):
-                popups.discard(event.window)
-            if event.type != X.MapNotify and not (
-                    event.type == X.ConfigureNotify and popups and
-                    (event.window == main or event.window in popups)):
-                continue
-            w = event.window
-        try:
-            if w != main:
-                if prop(w, pid_atom) != pid:
-                    continue
-                if w.get_attributes().map_state != X.IsViewable:
+        # A resize can queue dozens of ConfigureNotify events. Only new maps
+        # need property lookups. Check stacking once per batch, even on a drag.
+        dirty = False
+        if not pending:
+            events = [d.next_event()]
+            events.extend(d.next_event() for _ in range(min(63, d.pending_events())))
+            for event in events:
+                w = getattr(event, 'window', None)
+                if event.type == X.DestroyNotify and w == main:
+                    return
+                if event.type in (X.UnmapNotify, X.DestroyNotify):
+                    popups.discard(w)
+                elif event.type == X.MapNotify:
+                    pending.append(w)
+                elif event.type == X.ConfigureNotify and (w == main or w in popups):
+                    dirty = True
+        for w in pending:
+            try:
+                if prop(w, pid_atom) != pid or w.get_attributes().map_state != X.IsViewable:
                     continue
                 if prop(w, kind_atom) == dialog and w.get_wm_transient_for():
                     popups.add(w)
                 elif w.get_wm_name() == 'CLIP STUDIO PAINT':
                     main = w
-            if main and popups:
-                # XQueryTree returns bottom to top. Keep newer dialogs above
-                # older ones; never focus, click or raise the desktop itself.
-                stack = desktop.query_tree().children
-                if main in stack:
-                    for child in reversed(stack[:stack.index(main)]):
-                        if child in popups:
-                            child.configure(sibling=main, stack_mode=X.Above)
-                    d.flush()
-        except error.BadWindow:
-            popups.discard(w)
+                else:
+                    continue
+                dirty = True
+            except error.BadWindow:
+                popups.discard(w)
+        pending = []
+        if dirty and main and popups:
+            # XQueryTree returns bottom to top. Keep newer dialogs above
+            # older ones; never focus, click or raise the desktop itself.
+            stack = desktop.query_tree().children
+            if main in stack:
+                for child in reversed(stack[:stack.index(main)]):
+                    if child in popups:
+                        # An unmap can already be queued behind a long drag.
+                        try:
+                            if child.get_attributes().map_state == X.IsViewable:
+                                child.configure(sibling=main, stack_mode=X.Above)
+                        except error.BadWindow:
+                            popups.discard(child)
+                d.flush()
 
 
 def run():
@@ -933,7 +942,7 @@ def run():
 
 try:
     run()
-except error.ConnectionClosedError:
+except (error.ConnectionClosedError, error.BadWindow):
     pass
 PYEOF
 }
@@ -967,6 +976,15 @@ LAUNCHEOF
 # drawing should not walk the whole materials library or fork per file.
 wine_bin="${WINESERVER%/*}/wine"
 if [[ ${1:-} == --winecfg ]]; then exec "$wine_bin" winecfg.exe; fi
+# Keep DXVK installed for other applications. WineD3D avoids DXVK's busy
+# wait for vertical blank on some setups. Only opt in for this Paint launch.
+if [[ ${1:-} == --wined3d ]]; then
+    CSP_RENDERER=wined3d
+    shift
+fi
+if [[ ${CSP_RENDERER:-} == wined3d ]]; then
+    export WINEDLLOVERRIDES="dxgi,d3d11,d3d10core=b${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
+fi
 args=()
 if (( $# )); then
     # Handle the entire file-manager selection in one Paint process. Wine's
@@ -977,16 +995,34 @@ if (( $# )); then
           "$WINEPREFIX/dosdevices/z:" -ef / ]]; then
         default_drives=1
     fi
+    files=() cwd=''
     for file in "$@"; do
         [[ -n $file ]] || continue
-        if [[ $default_drives == 1 && $file == /* && $file != *\\* && $file != *:* && $file != "$WINEPREFIX"/* ]]; then
-            WIN_PATH="Z:${file//\//\\}"
-        else
-            WIN_PATH=$("${WINESERVER%/*}/winepath" --windows "$file") || exit 1
+        files+=("$file")
+        (( default_drives )) || continue
+        if [[ $file != /* ]]; then
+            # Wine resolves a relative path from the physical working directory.
+            if [[ -z $cwd ]]; then cwd=$(pwd -P) || default_drives=0; fi
+            file="${cwd%/}/${file#./}"
         fi
-        [[ -n "$WIN_PATH" ]] || exit 1
-        args+=("$WIN_PATH")
+        if [[ $file == *\\* || $file == *:* || $file == "$WINEPREFIX"/* ||
+              $file == *//* || $file == */./* || $file == */../* || $file == *$'\n'* || $PWD == *$'\n'* ]]; then
+            default_drives=0
+        else
+            args+=("Z:${file//\//\\}")
+        fi
     done
+    if (( ! default_drives && ${#files[@]} )); then
+        # One Wine startup for the entire selection, including custom drives.
+        # Keep item boundaries even for names containing a newline or a dash.
+        exec {paths}< <(exec "${WINESERVER%/*}/winepath" --windows -0 -- "${files[@]}")
+        converter=$!
+        mapfile -d '' -t args <&"$paths"
+        exec {paths}<&-
+        wait "$converter" || exit 1
+        (( ${#args[@]} == ${#files[@]} )) || exit 1
+        for file in "${args[@]}"; do [[ -n $file ]] || exit 1; done
+    fi
 fi
 
 if [[ -z ${DISPLAY:-} || ${CSP_WINDOW_FIXES:-1} == 0 ]]; then
@@ -1090,8 +1126,8 @@ done
 # One reader, at most 8 MiB per file and 64 MiB in total. No SQLite writes.
 if (( ${#files[@]} )); then head -q -c 8M -- "${files[@]:0:8}" >/dev/null; fi
 WARMEOF
-    mkdir -p "$HOME/.config/systemd/user"
-    cat > "$HOME/.config/systemd/user/csp-wineserver.service" << EOF
+    [[ -d $HOME/.config/systemd/user ]] || mkdir -p "$HOME/.config/systemd/user"
+    _save_text "$HOME/.config/systemd/user/csp-wineserver.service" 644 << EOF
 [Unit]
 Description=Wine server pre-warm for CSP
 
@@ -1115,18 +1151,57 @@ _copy_patch() {
     cmp -s "$1" "$2" || cp --remove-destination -- "$1" "$2"
 }
 
+# Wine's regedit accepts REGEDIT4 on stdin. Import all settings for this
+# stage at once, including repairs, even if user.reg has not been flushed.
+_runtime_registry() {
+    cat <<'REGEOF'
+REGEDIT4
+
+[HKEY_CURRENT_USER\Software\Wine\DllOverrides]
+"dcomp"="native,builtin"
+REGEOF
+    if (( VIDEO_PATCHED )); then
+        printf '%s\n' '"mfplat"="native,builtin"' '"mfreadwrite"="native,builtin"'
+    fi
+    # A Wine-only upgrade should not change the user's compatibility settings.
+    if (( UPDATE_WINE )); then return 0; fi
+    if (( ! UPDATE_ONLY )); then
+        cat <<'REGEOF'
+"concrt140"="native,builtin"
+
+[HKEY_CURRENT_USER\Software\Wine]
+"Version"="win10"
+REGEOF
+    fi
+    cat <<'REGEOF'
+
+[HKEY_CURRENT_USER\Software\Wine\WineDbg]
+"ShowCrashDialog"=dword:00000000
+
+[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\PlugPlay]
+"Start"=dword:00000004
+
+[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\WineBus]
+"Start"=dword:00000004
+REGEOF
+    if (( CJK_READY )); then _cjk_registry; fi
+}
+
 _install_runtime_patches() {
     local dcomp pthread
+    local font_name="WenQuanYi Micro Hei" font_file="wqy-microhei.ttc"
+    local VIDEO_PATCHED=0 CJK_READY=0
     fetch_asset "patches/dcomp/dcomp.dll" dcomp
     fetch_asset "patches/dcomp/libwinpthread-1.dll" pthread
     [[ -s "$dcomp" && -s "$pthread" ]] || die "missing dcomp.dll or libwinpthread-1.dll"
-    mkdir -p "$SYS32" "$LAUNCHER_DIR"
+    [[ -d $SYS32 && -d $LAUNCHER_DIR ]] || mkdir -p "$SYS32" "$LAUNCHER_DIR"
     _copy_patch "$dcomp" "$LAUNCHER_DIR/dcomp.dll"
     _copy_patch "$dcomp" "$SYS32/dcomp.dll"
     _copy_patch "$pthread" "$SYS32/libwinpthread-1.dll"
-    run wine reg add "HKCU\\Software\\Wine\\DllOverrides" /v "dcomp" /t REG_SZ /d "native,builtin" /f || warn "failed to set dcomp override"
     ok "dcomp.dll (login/store panels)"
     _install_patches
+    if (( ! UPDATE_WINE )); then install_cjk_font_fix; fi
+    _runtime_registry | run "$WINE_BIN" regedit /S - || die "could not apply Wine registry settings"
 }
 
 _install_patches() {
@@ -1152,7 +1227,6 @@ _install_patches() {
        [[ -f "$_patches_win/mfreadwrite.dll" ]] &&
        [[ -f "$_patches_win/winegstreamer.dll" ]] &&
        [[ -f "$_patches_unix/winegstreamer.so" ]]; then
-        mkdir -p "$SYS32"
         local _wine_win="$WINE_DIR/lib/wine/x86_64-windows"
         [[ -d "$_wine_win" ]] || _wine_win="$WINE_DIR/lib64/wine/x86_64-windows"
         local _wine_unix="$WINE_DIR/lib/wine/x86_64-unix"
@@ -1169,21 +1243,7 @@ _install_patches() {
     fi
 
     if [[ $_ok -eq 1 ]]; then
-        if ! run wine reg add "HKCU\\Software\\Wine\\DllOverrides" /v "mfplat" /t REG_SZ /d "native,builtin" /f ||
-           ! run wine reg add "HKCU\\Software\\Wine\\DllOverrides" /v "mfreadwrite" /t REG_SZ /d "native,builtin" /f; then
-            # wine reg add can potentially fail during a Wine version upgrade (prefix migration,
-            # new wineserver not ready).  Fall back to writing a .reg file directly.
-            local _reg_tmp="$WINEPREFIX/drive_c/windows/Temp/mf-overrides.reg"
-            cat > "$_reg_tmp" << 'REGEOF'
-REGEDIT4
-
-[HKEY_CURRENT_USER\Software\Wine\DllOverrides]
-"mfplat"="native,builtin"
-"mfreadwrite"="native,builtin"
-REGEOF
-            run wine regedit /S 'C:\windows\Temp\mf-overrides.reg' || warn "failed to set mfplat/mfreadwrite overrides"
-            rm -f "$_reg_tmp"
-        fi
+        VIDEO_PATCHED=1
         ok "patches applied: video export"
     else
         warn "exact patches not available for Wine ${WINE_VERSION}; video export may not work"
@@ -1373,14 +1433,10 @@ if [[ $UPDATE_ONLY -eq 1 ]]; then
         ok "registry, DXVK, fonts, FreeType, Gecko and patches (dry run)"
     else
         _bundle_freetype
-        run wine reg add "HKCU\\Software\\Wine\\WineDbg" /v ShowCrashDialog /t REG_DWORD /d 0 /f || true
-        run wine reg add "HKLM\\System\\CurrentControlSet\\Services\\PlugPlay" /v Start /t REG_DWORD /d 4 /f || true
-        run wine reg add "HKLM\\System\\CurrentControlSet\\Services\\WineBus" /v Start /t REG_DWORD /d 4 /f || true
         _ensure_dxvk_config
-        ok "registry + dxvk.conf"
-        install_cjk_font_fix
         _install_gecko
         _install_runtime_patches
+        ok "registry + dxvk.conf"
     fi
 fi
 
@@ -1637,15 +1693,8 @@ _install_gecko
 
 # compatibility settings (must be after winetricks, dotnet48 resets the version)
 if [[ $DRY_RUN -eq 0 ]]; then
-    run wine reg add "HKCU\\Software\\Wine" /v Version /t REG_SZ /d "win10" /f || warn "failed to set windows version"
-    run wine reg add "HKCU\\Software\\Wine\\DllOverrides" /v "concrt140" /t REG_SZ /d "native,builtin" /f || warn "failed to set concrt140 override"
-    run wine reg add "HKCU\\Software\\Wine\\WineDbg" /v ShowCrashDialog /t REG_DWORD /d 0 /f || warn "failed to suppress crash dialog"
-
-    # Disable unnecessary Wine services that slow down startup
-    run wine reg add "HKLM\\System\\CurrentControlSet\\Services\\PlugPlay" /v Start /t REG_DWORD /d 4 /f || true
-    run wine reg add "HKLM\\System\\CurrentControlSet\\Services\\WineBus" /v Start /t REG_DWORD /d 4 /f || true
-
     _ensure_dxvk_config
+    _install_runtime_patches
 fi
 ok "windows version: win10"
 ok "dll overrides + dxvk.conf"
@@ -1654,9 +1703,6 @@ if [[ $DRY_RUN -eq 1 ]]; then
     ok "dcomp.dll (login/store panels)"
     ok "mfplat + winegstreamer (video export)"
     ok "CJK font: WenQuanYi Micro Hei (dry run)"
-else
-    _install_runtime_patches
-    install_cjk_font_fix
 fi
 
 # [5/7] install CSP
@@ -1701,9 +1747,18 @@ else
 
     ok "Clip Studio Paint"
 
-    run wine reg add "HKCU\\Software\\Wine\\AppDefaults\\msedgewebview2.exe" /v Version /t REG_SZ /d "win7" /f || warn "failed to set webview2 version"
-    run wine reg add "HKCU\\Software\\Wine\\AppDefaults\\CLIPStudioPaint.exe" /v Version /t REG_SZ /d "win81" /f || warn "failed to set CSP version"
-    run wine reg add "HKCU\\Software\\Wine\\AppDefaults\\CLIPStudio.exe" /v Version /t REG_SZ /d "win81" /f || warn "failed to set CLIP STUDIO version"
+    run "$WINE_BIN" regedit /S - <<'REGEOF' || die "could not apply application compatibility settings"
+REGEDIT4
+
+[HKEY_CURRENT_USER\Software\Wine\AppDefaults\msedgewebview2.exe]
+"Version"="win7"
+
+[HKEY_CURRENT_USER\Software\Wine\AppDefaults\CLIPStudioPaint.exe]
+"Version"="win81"
+
+[HKEY_CURRENT_USER\Software\Wine\AppDefaults\CLIPStudio.exe]
+"Version"="win81"
+REGEOF
 fi
 
 fi # end UPDATE_ONLY skip
@@ -1728,7 +1783,7 @@ _install_file_magic() {
         warn "existing ~/.magic or ~/.magic.mgc left untouched"
         return 0
     fi
-    cat > "$rule" << 'MAGIC'
+    _save_text "$rule" 644 << 'MAGIC'
 0 string CSFCHUNK Clip Studio Paint
 !:mime application/x-clip
 MAGIC
@@ -1753,42 +1808,51 @@ if [[ $DRY_RUN -eq 1 ]]; then
     if (( FILE_MAGIC )); then ok "$HOME/.magic for file(1) if unused (dry run)"; fi
 else
 
-# --- APP ICONS ---
-# We pull the icons from the Wikimedea Commons and avoid shipping them in the repo to comply with trademark laws.
-# This way if an icon is missing for some reason we still have a backup icon to use.
+# Both entries use the same Wikimedia Commons icon. Keep valid local copies.
 ICON_THEME_DIR="$HOME/.local/share/icons/hicolor/512x512/apps"
 ICON_PAINT="$ICON_THEME_DIR/clipstudiopaint.png"
 ICON_STUDIO="$ICON_THEME_DIR/clipstudio.png"
 ICON_URL="https://upload.wikimedia.org/wikipedia/commons/1/14/Clipstudiopaint_app_logo.png"
-mkdir -p "$ICON_THEME_DIR"
+[[ -d $ICON_THEME_DIR ]] || mkdir -p "$ICON_THEME_DIR"
 
-_fetch_icon() {
-    local dest="$1"
-    if [[ -f "$dest" ]] && file "$dest" | grep -q 'PNG image'; then
-        ok "icon: $(basename "$dest") (cached)"
-        return
-    fi
-    local tmp="${dest}.part"
-    if wget -q --timeout=30 --tries=3 -O "$tmp" "$ICON_URL" && file "$tmp" | grep -q 'PNG image'; then
-        mv "$tmp" "$dest"
-        ok "icon: $(basename "$dest")"
-    else
-        rm -f "$tmp" 2>/dev/null || true
-        warn "icon download failed: $(basename "$dest")"
-    fi
+_fetch_icons() {
+    local -a icons=("$ICON_PAINT" "$ICON_STUDIO") formats
+    local idx src='' dest tmp
+    mapfile -t formats < <(file -b --mime-type -- "${icons[@]}" 2>/dev/null)
+    for idx in "${!icons[@]}"; do
+        if [[ ${formats[idx]:-} == image/png ]]; then src=${icons[idx]}; fi
+    done
+    for idx in "${!icons[@]}"; do
+        dest=${icons[idx]}
+        if [[ ${formats[idx]:-} == image/png ]]; then
+            ok "icon: ${dest##*/} (cached)"
+            continue
+        fi
+        tmp=$(mktemp "$dest.XXXXXX")
+        if [[ -n $src ]]; then
+            cp -- "$src" "$tmp"
+        elif ! wget -q --timeout=30 --tries=3 -O "$tmp" "$ICON_URL" || [[ $(file -b --mime-type -- "$tmp") != image/png ]]; then
+            rm -f -- "$tmp"
+            warn "icon download failed"
+            return
+        fi
+        chmod 644 "$tmp"
+        mv -fT -- "$tmp" "$dest"
+        src=$dest
+        ok "icon: ${dest##*/}"
+    done
 }
 
-_fetch_icon "$ICON_PAINT"
-_fetch_icon "$ICON_STUDIO"
+_fetch_icons
 
 _write_launchers
 ok "launch scripts"
 
 DESKTOP_FILE="$HOME/.local/share/applications/clipstudiopaint.desktop"
 DESKTOP_STUDIO="$HOME/.local/share/applications/clipstudio.desktop"
-mkdir -p "$HOME/.local/share/applications"
+[[ -d ${DESKTOP_FILE%/*} ]] || mkdir -p "${DESKTOP_FILE%/*}"
 
-cat > "$DESKTOP_FILE" << EOF
+_save_text "$DESKTOP_FILE" 755 << EOF
 [Desktop Entry]
 Name=Clip Studio Paint
 Exec=$(_desktop_exec "$LAUNCH_SCRIPT") %F
@@ -1798,14 +1862,18 @@ Categories=Graphics;
 MimeType=application/x-clip;
 StartupWMClass=clipstudiopaint.exe
 Icon=$ICON_PAINT
-Actions=WineConfig;
+Actions=WineD3D;WineConfig;
+
+[Desktop Action WineD3D]
+Name=Launch Paint with WineD3D
+Exec=$(_desktop_exec "$LAUNCH_SCRIPT") --wined3d
 
 [Desktop Action WineConfig]
 Name=Configure Wine for Paint
 Exec=$(_desktop_exec "$LAUNCH_SCRIPT") --winecfg
 EOF
 
-cat > "$DESKTOP_STUDIO" << EOF
+_save_text "$DESKTOP_STUDIO" 755 << EOF
 [Desktop Entry]
 Name=CLIP STUDIO
 Exec=$(_desktop_exec "$LAUNCHER_STUDIO")
@@ -1816,12 +1884,22 @@ StartupWMClass=clipstudio.exe
 Icon=$ICON_STUDIO
 EOF
 
-chmod +x "$DESKTOP_FILE" "$DESKTOP_STUDIO"
 ok "desktop entries"
 
+_desktop_cache_current() {
+    [[ -s $1 && ! $DESKTOP_FILE -nt $1 && ! $DESKTOP_STUDIO -nt $1 &&
+       ! $ICON_PAINT -nt $1 && ! $ICON_STUDIO -nt $1 ]]
+}
+
 if [[ "${XDG_CURRENT_DESKTOP:-}" == *"KDE"* ]]; then
-    cp "$DESKTOP_FILE"   "$HOME/Desktop/clipstudiopaint.desktop" 2>/dev/null || true
-    cp "$DESKTOP_STUDIO" "$HOME/Desktop/clipstudio.desktop"      2>/dev/null || true
+    if [[ -d $HOME/Desktop ]]; then
+        for entry in "$DESKTOP_FILE" "$DESKTOP_STUDIO"; do
+            copy="$HOME/Desktop/${entry##*/}"
+            if [[ ! -x $copy ]] || ! cmp -s -- "$entry" "$copy"; then
+                install -m755 -- "$entry" "$copy" 2>/dev/null || warn "could not refresh $copy"
+            fi
+        done
+    fi
 
     _kwinrc="${XDG_CONFIG_HOME:-$HOME/.config}/kwinrulesrc"
     _kwc="" _krc=""
@@ -1908,29 +1986,38 @@ if [[ "${XDG_CURRENT_DESKTOP:-}" == *"KDE"* ]]; then
     else
         warn "kwriteconfig not found, set window rules manually"
     fi
-    # rebuild the KDE menu database so updated .desktop entries + icons show up immediately
-    if command -v kbuildsycoca6 >/dev/null 2>&1; then
-        kbuildsycoca6 2>/dev/null || true
-    elif command -v kbuildsycoca5 >/dev/null 2>&1; then
-        kbuildsycoca5 2>/dev/null || true
-    fi
+    # Only rebuild the current KDE version's menu if its cache is missing or stale.
+    for version in 6 5; do
+        command -v "kbuildsycoca$version" >/dev/null || continue
+        current=0
+        for db in "${XDG_CACHE_HOME:-$HOME/.cache}/ksycoca${version}_"*; do
+            if _desktop_cache_current "$db"; then current=1; break; fi
+        done
+        (( current )) || "kbuildsycoca$version" 2>/dev/null || true
+        break
+    done
 fi
 
-update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
-gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
+db="${DESKTOP_FILE%/*}/mimeinfo.cache"
+if ! _desktop_cache_current "$db" || ! grep -Eq '^application/x-clip=([^;]+;)*clipstudiopaint\.desktop;' "$db"; then
+    update-desktop-database "${db%/*}" 2>/dev/null || true
+fi
+db="$HOME/.local/share/icons/hicolor/icon-theme.cache"
+if [[ ! -s $db || $ICON_PAINT -nt $db || $ICON_STUDIO -nt $db ]] || ! LC_ALL=C grep -aFq clipstudiopaint "$db"; then
+    gtk-update-icon-cache -f -t "${db%/*}" 2>/dev/null || true
+fi
 
 # Avoid silently reusing the old, unversioned helper cached by curl installs.
 fetch_asset "patches/thumbnailer/clip-thumbnailer" THUMBNAILER_SRC "-$ASSET_REV"
 THUMBNAILER_BIN="$HOME/.local/bin/clip-thumbnailer"
 
-mkdir -p "$HOME/.local/bin"
 if [[ ! -x "$THUMBNAILER_BIN" ]] || ! cmp -s "$THUMBNAILER_SRC" "$THUMBNAILER_BIN"; then
     install -Dm755 "$THUMBNAILER_SRC" "$THUMBNAILER_BIN"
 fi
 
 # A previous install can have a working binary but no MIME or thumbnailer entry.
 _MIME_DIR="$HOME/.local/share/mime"
-mkdir -p "$_MIME_DIR/packages"
+[[ -d $_MIME_DIR/packages ]] || mkdir -p "$_MIME_DIR/packages"
 if [[ ! -s "$_MIME_DIR/packages/clip.xml" ]]; then
     cat > "$_MIME_DIR/packages/clip.xml" << 'MIMEEOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -1942,12 +2029,13 @@ if [[ ! -s "$_MIME_DIR/packages/clip.xml" ]]; then
 </mime-info>
 MIMEEOF
 fi
-if [[ ! -s "$_MIME_DIR/mime.cache" || "$_MIME_DIR/packages/clip.xml" -nt "$_MIME_DIR/mime.cache" ]]; then
+if [[ ! -s "$_MIME_DIR/mime.cache" || "$_MIME_DIR/packages/clip.xml" -nt "$_MIME_DIR/mime.cache" ]] ||
+   ! LC_ALL=C grep -aFq application/x-clip "$_MIME_DIR/mime.cache"; then
     update-mime-database "$_MIME_DIR" 2>/dev/null || warn "could not refresh the MIME database"
 fi
 
 _THUMB_DIR="$HOME/.local/share/thumbnailers"
-mkdir -p "$_THUMB_DIR"
+[[ -d $_THUMB_DIR ]] || mkdir -p "$_THUMB_DIR"
 if [[ ! -s "$_THUMB_DIR/clip.thumbnailer" ]]; then
     cat > "$_THUMB_DIR/clip.thumbnailer" << THUMBEOF
 [Thumbnailer Entry]
@@ -1992,7 +2080,12 @@ if [[ "${_prewarm,,}" != "n" ]]; then
         ok "wineserver service (dry run)"
     else
         _write_prewarm_service
-        if systemctl --user daemon-reload 2>/dev/null && systemctl --user enable --now csp-wineserver.service 2>/dev/null; then
+        # Avoid reloading all user units if the enabled service is current.
+        # A failed previous reload or a changed drop-in still needs attention.
+        if (( UPDATE_ONLY )) && [[ $(systemctl --user show csp-wineserver.service -p NeedDaemonReload --value 2>/dev/null) == no ]] &&
+           systemctl --user start csp-wineserver.service 2>/dev/null; then
+            ok "wineserver service already enabled"
+        elif systemctl --user daemon-reload 2>/dev/null && systemctl --user enable --now csp-wineserver.service 2>/dev/null; then
             ok "wineserver service enabled"
         else
             warn "could not enable wineserver service"
