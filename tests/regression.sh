@@ -181,12 +181,13 @@ EOF
     ln -s /usr/bin/false "$tmp/bin/wineboot"
     run_setup() {
         : > "$CALLS"
-        timeout 15 python3 -I - > "$tmp/boot" <<'PY'
-import os, pty
+        timeout 15 python3 -I - "$@" > "$tmp/boot" <<'PY'
+import os, pty, sys
 pid, fd = pty.fork()
 if not pid:
-    os.execl('./install.sh', './install.sh', '--skip-winetricks')
-os.write(fd, b'3\n1\n\nn\n')
+    os.execl('./install.sh', './install.sh', '--skip-winetricks', *sys.argv[2:])
+choice = b'10\n' + os.fsencode(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1] else b'1'
+os.write(fd, b'3\n' + choice + b'\n\nn\n')
 while True:
     try:
         data = os.read(fd, 8192)
@@ -198,20 +199,43 @@ while True:
 raise SystemExit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
 PY
     }
-    status=0
-    BOOT_CODE=53 run_setup || status=$?
-    [[ $status == 1 ]]
-    grep -Fxq 'mscoree,mshtml= wineboot.exe --init' "$CALLS"
-    grep -Fq 'initialising prefix failed (exit 53)' "$tmp/boot"
-    [[ $(grep -c 'ERROR:' "$tmp/boot") == 1 ]]
+    for mode in normal verbose; do
+        args=()
+        if [[ $mode == verbose ]]; then args=('' --verbose); fi
+        status=0
+        BOOT_CODE=53 run_setup "${args[@]}" || status=$?
+        [[ $status == 1 ]]
+        grep -Fxq 'mscoree,mshtml= wineboot.exe --init' "$CALLS"
+        grep -Fq 'initialising prefix failed (exit 53)' "$tmp/boot"
+        [[ $(grep -c 'ERROR:' "$tmp/boot") == 1 ]]
+    done
     echo 'ok: bundled wineboot, no Mono/Gecko prompts, single diagnostic with exit code'
+    personal="$XDG_DATA_HOME/applications/My CLIP STUDIO PAINT profile.desktop"
+    echo custom > "$personal"
     run_setup
     grep -Fq 'MicrosoftEdgeWebView2RuntimeInstallerX64.exe /silent /install' "$CALLS"
     grep -Fq 'all done!' "$tmp/boot"
-    run_setup
+    cache="$XDG_CACHE_HOME/csp-install"
+    rm "$cache/MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
+    run_setup "$cache/CSP_512w_setup.exe"
     grep -Fq 'WebView2 Runtime (already installed)' "$tmp/boot"
     if grep -q 'MicrosoftEdgeWebView2RuntimeInstallerX64.exe' "$CALLS"; then exit 1; fi
-    echo 'ok: full install flow with mocked Wine, verify and reuse WebView2 on reinstall'
+    [[ $(<"$WINEPREFIX/dxvk.conf") == custom && $(<"$personal") == custom ]]
+    echo 'ok: reinstall from cache reuses WebView2, preserves DXVK and personal shortcuts'
+
+    echo different > "$HOME/CSP_512w_setup.exe"
+    run_setup "$HOME/CSP_512w_setup.exe"
+    grep -Fxq "winemenubuilder.exe=d $HOME/CSP_512w_setup.exe" "$CALLS"
+    [[ $(<"$cache/CSP_512w_setup.exe") == cached ]]
+    for release in 1 2; do
+        url="https://example.invalid/CSP_512w_setup.exe?release=$release"
+        digest=$(printf '%s' "$url" | sha256sum)
+        path="$cache/custom-${digest%% *}.exe"
+        echo "$release" > "$path"
+        run_setup "$url"
+        grep -Fxq "winemenubuilder.exe=d $path" "$CALLS"
+    done
+    echo 'ok: different local installers and URLs with identical basenames stay separate'
 fi
 
 rc="$XDG_CONFIG_HOME/kwinrulesrc"

@@ -114,6 +114,8 @@ FREETYPE_VERSION="2.13.2"
 FREETYPE_URL="https://archive.archlinux.org/packages/f/freetype2/freetype2-${FREETYPE_VERSION}-1-x86_64.pkg.tar.zst"
 FREETYPE32_URL="https://archive.archlinux.org/packages/l/lib32-freetype2/lib32-freetype2-${FREETYPE_VERSION}-1-x86_64.pkg.tar.zst"
 WEBVIEW2_URL="https://msedge.sf.dl.delivery.mp.microsoft.com/filestreamingservice/files/76eb3dc4-7851-45b7-a392-460523b0e2bb/MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
+WEBVIEW2_INSTALLER="$DOWNLOAD_DIR/MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
+WEBVIEW2_APP="$WINEPREFIX/drive_c/Program Files (x86)/Microsoft/EdgeWebView/Application"
 WINETRICKS_URL="https://raw.githubusercontent.com/Winetricks/winetricks/master/src/winetricks"
 GECKO_VERSION="2.47.4"
 GECKO_URL="https://dl.winehq.org/wine/wine-gecko/${GECKO_VERSION}/wine-gecko-${GECKO_VERSION}-x86_64.msi"
@@ -349,13 +351,22 @@ _install_gecko() {
 # Edge Update may keep running after copying the browser. Check both the
 # registered runtime version and its executable before reporting success.
 _webview2_ready() {
-    local app="$WINEPREFIX/drive_c/Program Files (x86)/Microsoft/EdgeWebView/Application"
     local key='HKLM\Software\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
     local version
-    [[ -d "$app" ]] || return 1
+    [[ -d "$WEBVIEW2_APP" ]] || return 1
     version=$(WINEDEBUG=-all "$WINE_BIN" reg query "$key" /v pv 2>/dev/null \
         | awk '$1=="pv" {sub(/\r$/, "", $3); print $3}') || return 1
-    [[ $version =~ ^[0-9]+(\.[0-9]+){3}$ && -s "$app/$version/msedgewebview2.exe" ]]
+    [[ $version =~ ^[0-9]+(\.[0-9]+){3}$ && -s "$WEBVIEW2_APP/$version/msedgewebview2.exe" ]]
+}
+
+_ensure_dxvk_config() {
+    [[ ! -s "$WINEPREFIX/dxvk.conf" ]] || return 0
+    cat > "$WINEPREFIX/dxvk.conf" << 'DXVKEOF'
+dxgi.deferSurfaceCreation = True
+dxvk.enableGraphicsPipelineLibrary = True
+dxvk.numCompilerThreads = 0
+dxvk.maxChunkSize = 16
+DXVKEOF
 }
 
 wait_for() {
@@ -366,7 +377,7 @@ wait_for() {
     fi
     if [[ $VERBOSE -eq 1 ]]; then
         info "$msg"
-        run "$@" || die "$msg failed"
+        run "$@" || die "$msg failed (exit $?). See the log for details."
         ok "$msg"
         return
     fi
@@ -1142,14 +1153,7 @@ if [[ $UPDATE_ONLY -eq 1 ]]; then
         run wine reg add "HKCU\\Software\\Wine\\WineDbg" /v ShowCrashDialog /t REG_DWORD /d 0 /f || true
         run wine reg add "HKLM\\System\\CurrentControlSet\\Services\\PlugPlay" /v Start /t REG_DWORD /d 4 /f || true
         run wine reg add "HKLM\\System\\CurrentControlSet\\Services\\WineBus" /v Start /t REG_DWORD /d 4 /f || true
-        if [[ ! -s "$WINEPREFIX/dxvk.conf" ]]; then
-            cat > "$WINEPREFIX/dxvk.conf" << 'DXVKEOF'
-dxgi.deferSurfaceCreation = True
-dxvk.enableGraphicsPipelineLibrary = True
-dxvk.numCompilerThreads = 0
-dxvk.maxChunkSize = 16
-DXVKEOF
-        fi
+        _ensure_dxvk_config
         ok "registry + dxvk.conf"
         install_cjk_font_fix
         _bundle_freetype
@@ -1186,7 +1190,7 @@ echo "    9) 1.13.2"
 echo "    10) custom installer path or URL"
 echo ""
 
-CSP_VERSION="" CSP_URL="" CSP_EXE_NAME=""
+CSP_VERSION="" CSP_URL="" CSP_INSTALLER=""
 while true; do
     if (( DRY_RUN )); then choice=1; else read -rp "  choice [1]: " choice </dev/tty; fi
     choice="${choice:-1}"
@@ -1202,21 +1206,17 @@ while true; do
         9) CSP_VERSION="1132"; break ;;
         10)
             read -rp "  path or URL: " custom </dev/tty
-            if [[ "$custom" == http* ]]; then
+            if [[ "$custom" == https://* || "$custom" == http://* ]]; then
                 CSP_URL="$custom"
-                CSP_EXE_NAME="$(basename "$custom")"
-                CSP_VERSION="custom"
-            elif [[ -f "$custom" ]]; then
-                CSP_EXE_NAME="$(basename "$custom")"
-                if [[ $DRY_RUN -eq 0 ]]; then
-                    mkdir -p "$DOWNLOAD_DIR"
-                    cp "$(realpath "$custom")" "$DOWNLOAD_DIR/$CSP_EXE_NAME"
-                fi
-                CSP_URL=""
-                CSP_VERSION="custom"
+                # URLs with the same basename can refer to different installers.
+                _url_id=$(printf '%s' "$custom" | sha256sum)
+                CSP_INSTALLER="$DOWNLOAD_DIR/custom-${_url_id%% *}.exe"
+            elif [[ -f "$custom" && -s "$custom" && -r "$custom" ]]; then
+                CSP_INSTALLER=$(realpath -- "$custom")
             else
-                echo "  file not found: $custom"; continue
+                echo "  file missing, empty or unreadable: $custom"; continue
             fi
+            CSP_VERSION="custom"
             break ;;
         *) echo "  pick 1-10" ;;
     esac
@@ -1224,7 +1224,7 @@ done
 
 if [[ "$CSP_VERSION" != "custom" ]]; then
     CSP_URL="https://vd.clipstudio.net/clipcontent/paint/app/${CSP_VERSION}/CSP_${CSP_VERSION}w_setup.exe"
-    CSP_EXE_NAME="CSP_${CSP_VERSION}w_setup.exe"
+    CSP_INSTALLER="$DOWNLOAD_DIR/CSP_${CSP_VERSION}w_setup.exe"
 fi
 # [1/7] dependencies
 
@@ -1289,7 +1289,7 @@ _need_wine=0
 [[ -x "$WINE_BIN" && -x "$WINESERVER_BIN" ]] || _need_wine=1
 
 if [[ -n "${CSP_URL:-}" ]]; then
-    download_progress "Clip Studio Paint" "$CSP_URL" "$DOWNLOAD_DIR/$CSP_EXE_NAME"
+    download_progress "Clip Studio Paint" "$CSP_URL" "$CSP_INSTALLER"
 else
     ok "Clip Studio Paint (local file)"
 fi
@@ -1322,7 +1322,10 @@ if (( _need_wine )); then
 else
     ok "Wine ${WINE_VERSION} (cached)"
 fi
-_queue_dl "WebView2 Runtime" "$WEBVIEW2_URL" "$DOWNLOAD_DIR/MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
+# On a reinstall, defer downloading until Wine can verify the existing runtime.
+if [[ ! -d "$WEBVIEW2_APP" ]]; then
+    _queue_dl "WebView2 Runtime" "$WEBVIEW2_URL" "$WEBVIEW2_INSTALLER"
+fi
 if (( ! SKIP_WINETRICKS )); then
     _queue_dl "winetricks" "$WINETRICKS_URL" "$WINETRICKS_BIN"
 fi
@@ -1355,12 +1358,9 @@ if [[ ${#_dl_pids[@]} -gt 0 ]]; then
     done
 fi
 
-if [[ $_need_wine -eq 1 ]] && [[ $DRY_RUN -eq 0 ]]; then
-    _extract_wine "$_wine_tar"
-    _bundle_freetype
-fi
-
 if [[ $DRY_RUN -eq 0 ]]; then
+    if (( _need_wine )); then _extract_wine "$_wine_tar"; fi
+    _bundle_freetype
     if (( ! SKIP_WINETRICKS )); then chmod +x "$WINETRICKS_BIN"; fi
     export PATH="$WINE_DIR/bin:$PATH"
 fi
@@ -1457,12 +1457,7 @@ if [[ $DRY_RUN -eq 0 ]]; then
     run wine reg add "HKLM\\System\\CurrentControlSet\\Services\\PlugPlay" /v Start /t REG_DWORD /d 4 /f || true
     run wine reg add "HKLM\\System\\CurrentControlSet\\Services\\WineBus" /v Start /t REG_DWORD /d 4 /f || true
 
-    cat > "$WINEPREFIX/dxvk.conf" << 'EOF'
-dxgi.deferSurfaceCreation = True
-dxvk.enableGraphicsPipelineLibrary = True
-dxvk.numCompilerThreads = 0
-dxvk.maxChunkSize = 16
-EOF
+    _ensure_dxvk_config
 fi
 ok "windows version: win10"
 ok "dll overrides + dxvk.conf"
@@ -1487,10 +1482,13 @@ else
     if _webview2_ready; then
         ok "WebView2 Runtime (already installed)"
     else
+        if [[ ! -s "$WEBVIEW2_INSTALLER" ]]; then
+            download_progress "WebView2 Runtime" "$WEBVIEW2_URL" "$WEBVIEW2_INSTALLER"
+        fi
         info "installing WebView2 (for login/store panels)."
         _webview_status=0
         env WINEDEBUG=-all WINEDLLOVERRIDES="winemenubuilder.exe=d" \
-            timeout -k 10s 180s "$WINE_BIN" "$DOWNLOAD_DIR/MicrosoftEdgeWebView2RuntimeInstallerX64.exe" /silent /install \
+            timeout -k 10s 180s "$WINE_BIN" "$WEBVIEW2_INSTALLER" /silent /install \
             >> "$LOG_FILE" 2>&1 || _webview_status=$?
         _log "WebView2 installer exit: $_webview_status"
         if _webview2_ready; then
@@ -1509,13 +1507,9 @@ else
     read -rp "press enter to continue..." </dev/tty
     info "CSP installer running, come back when done..."
     env WINEDEBUG=-all WINEDLLOVERRIDES="winemenubuilder.exe=d" \
-        wine "$DOWNLOAD_DIR/$CSP_EXE_NAME" >> "$LOG_FILE" 2>&1 &
-    wait $! || die "CSP installer failed"
+        wine "$CSP_INSTALLER" >> "$LOG_FILE" 2>&1 &
+    wait $! || die "CSP installer failed (exit $?)"
     [[ -f "$CSP_INSTALL_PATH" ]] || die "CSP not found after install, did you complete the installer?"
-
-    find "$HOME/.local/share/applications" -name "*CLIP STUDIO PAINT*.desktop" -delete 2>/dev/null || true
-    find "$HOME/Desktop" -name "*CLIP STUDIO PAINT*.desktop" -delete 2>/dev/null || true
-    ok "Removed installer-generated launchers"
 
     ok "Clip Studio Paint"
 
