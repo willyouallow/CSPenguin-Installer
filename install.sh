@@ -581,6 +581,15 @@ _try_fetch_patch() {
     fi
 }
 
+# Check both installed and staged bundles without starting Wine.
+_wine_runtime_ready() {
+    local dir="$1" file
+    [[ -x "$dir/bin/wine" && -x "$dir/bin/wineserver" ]] || return 1
+    for file in x86_64-unix/ntdll.so x86_64-windows/kernel32.dll; do
+        [[ -s "$dir/lib/wine/$file" || -s "$dir/lib64/wine/$file" ]] || return 1
+    done
+}
+
 # ============================================================
 # extract Wine tarball to LAUNCHER_DIR
 # ============================================================
@@ -595,7 +604,7 @@ _extract_wine() {
         die "Cannot extract $_wine_tar. Remove the damaged archive and retry."
     fi
     for candidate in "$stage/wine-${WINE_VERSION}"{,-amd64,-plain-amd64,-staging-amd64}; do
-        [[ -x "$candidate/bin/wine" && -x "$candidate/bin/wineserver" ]] || continue
+        _wine_runtime_ready "$candidate" || continue
         if [[ -e "$WINE_DIR" ]]; then mv -- "$WINE_DIR" "$stage/previous"; fi
         if ! mv -- "$candidate" "$WINE_DIR"; then
             [[ ! -d "$stage/previous" ]] || mv -- "$stage/previous" "$WINE_DIR"
@@ -606,7 +615,7 @@ _extract_wine() {
         return
     done
     rm -rf -- "$stage"
-    die "Wine ${WINE_VERSION} archive is missing wine or wineserver"
+    die "Wine ${WINE_VERSION} archive is missing wine, wineserver, ntdll.so or kernel32.dll"
 }
 
 # ============================================================
@@ -1295,6 +1304,10 @@ if [[ $UPDATE_ONLY -eq 1 || $UPDATE_WINE -eq 1 ]] && [[ ! -f "$LAUNCH_SCRIPT" ]]
     esac
 fi
 
+if (( UPDATE_ONLY || UPDATE_WINE )) && [[ ! -f "$CSP_INSTALL_PATH" ]]; then
+    die "CSP not found at $CSP_INSTALL_PATH — check WINEPREFIX or run a full install first"
+fi
+
 # ============================================================
 # --update-wine / -w : install the supported Wine runtime without reinstalling CSP
 # ============================================================
@@ -1322,7 +1335,7 @@ if [[ $UPDATE_WINE -eq 1 ]]; then
         info "check https://github.com/$REPO for an updated installer script"
     fi
 
-    if [[ "$_current_wine" == "$WINE_VERSION" && -x "$WINE_BIN" && -x "$WINESERVER_BIN" ]]; then
+    if [[ "$_current_wine" == "$WINE_VERSION" ]] && _wine_runtime_ready "$WINE_DIR"; then
         echo ""
         echo -e "  ${YELLOW}${BOLD}already at supported Wine $WINE_VERSION${RESET} ${DIM}-- nothing to update${RESET}"
         echo ""
@@ -1415,12 +1428,7 @@ if [[ $UPDATE_ONLY -eq 1 ]]; then
     export PATH="$WINE_DIR/bin:$PATH"
     export WINEPREFIX WINEARCH WINESERVER="$WINESERVER_BIN"
 
-    if [[ ! -x "$WINE_BIN" || ! -x "$WINESERVER_BIN" ]]; then
-        die "Wine not found at $WINE_DIR — run a full install first"
-    fi
-    if [[ ! -f "$CSP_INSTALL_PATH" ]]; then
-        die "CSP not found at $CSP_INSTALL_PATH — run a full install first"
-    fi
+    _wine_runtime_ready "$WINE_DIR" || die "Wine missing or incomplete at $WINE_DIR — run --update-wine to repair it"
 
     echo ""
     echo -e "  ${TEAL}${BOLD}CSPenguin update mode${RESET}"
@@ -1565,7 +1573,7 @@ fi
 
 _wine_tar="$DOWNLOAD_DIR/wine-${WINE_VERSION}-amd64.tar.xz"
 _need_wine=0
-[[ -x "$WINE_BIN" && -x "$WINESERVER_BIN" ]] || _need_wine=1
+_wine_runtime_ready "$WINE_DIR" || _need_wine=1
 
 if [[ -n "${CSP_URL:-}" ]]; then
     download_progress "Clip Studio Paint" "$CSP_URL" "$CSP_INSTALLER"

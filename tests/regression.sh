@@ -49,6 +49,8 @@ ft="$runtime/lib/freetype2-2.13.2"
 mkdir -p "$runtime/bin" "$ft"/{lib32,lib64} "$runtime/lib/wine/"x86_64-{windows,unix} \
     "$sys32/gecko/2.47.4/wine_gecko" "${csp%/*}" "$HOME/.local/bin" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME/csp-install"
 touch "$csp" "$XDG_CACHE_HOME/csp-install/unrelated.part"
+echo ELF > "$runtime/lib/wine/x86_64-unix/ntdll.so"
+echo MZ > "$runtime/lib/wine/x86_64-windows/kernel32.dll"
 echo custom > "$WINEPREFIX/dxvk.conf"
 echo 'custom launcher wine-11.4' > "$launcher/csp-launch.sh"
 for lib in lib32 lib64; do echo kept > "$ft/$lib/libfreetype.so.6"; done
@@ -123,6 +125,16 @@ done
 [[ $(<"$WINEPREFIX/dxvk.conf") == custom && $(<"$ft/lib32/libfreetype.so.6") == kept ]]
 echo 'ok: update previews leave the prefix, runtime and cache untouched'
 
+# The launcher alone cannot identify the prefix to upgrade.
+wrong="$tmp/other prefix"
+if WINEPREFIX="$wrong" ./install.sh --update-wine -n &> "$tmp/error"; then exit 1; fi
+grep -Fq 'check WINEPREFIX' "$tmp/error"
+[[ ! -e $XDG_CACHE_HOME/csp-install/csp-install.log ]]
+if WINEPREFIX="$wrong" ./install.sh --update-wine &> "$tmp/error"; then exit 1; fi
+grep -Fq 'check WINEPREFIX' "$tmp/error"
+[[ ! -e $wrong && ! -e $CALLS && $(<"$launcher/csp-launch.sh") == 'custom launcher wine-11.4' ]]
+echo 'ok: Wine update rejects a missing CSP prefix before any network or service calls'
+
 # Simulate a damaged runtime and bad cached download. Neither an unreadable
 # archive nor a valid archive with missing binaries may destroy the runtime.
 mv "$runtime/bin/wineserver" "$tmp/server"
@@ -133,17 +145,22 @@ grep -Fq 'Wine 11.4 checksum mismatch (SHA-256)' "$tmp/error"
 if grep -Fq 'extracting Wine' "$tmp/error"; then exit 1; fi
 [[ -x "$runtime/bin/wine" && -f "$ft/lib32/libfreetype.so.6" ]]
 
-# Pin each test fixture in a disposable script so we still exercise tar and
-# the executable checks after the digest has passed.
+# Pin synthetic archives in a temporary checkout to exercise extraction.
+ln -s "$root/patches" "$tmp/patches"
+pin_archive() {
+    local sum
+    sum=$(sha256sum < "$archive")
+    sed "s/^WINE_SHA256=.*/WINE_SHA256=${sum%% *}/" install.sh > "$tmp/install.sh"
+    chmod +x "$tmp/install.sh"
+}
 for kind in corrupt partial; do
     expected='Cannot extract'
     if [[ $kind == partial ]]; then
         tar -cf "$archive" -C "$launcher" wine-11.4/bin/wine
-        expected='missing wine or wineserver'
+        expected='missing wine, wineserver'
     fi
-    sum=$(sha256sum < "$archive")
-    sed "s/^WINE_SHA256=.*/WINE_SHA256=${sum%% *}/" install.sh > "$tmp/fixture.sh"
-    if bash "$tmp/fixture.sh" --update-wine &> "$tmp/error"; then exit 1; fi
+    pin_archive
+    if "$tmp/install.sh" --update-wine &> "$tmp/error"; then exit 1; fi
     grep -Fq "$expected" "$tmp/error"
     [[ -x "$runtime/bin/wine" && -f "$ft/lib32/libfreetype.so.6" ]]
 done
@@ -210,6 +227,32 @@ if grep -Eq '^(fc-cache|sudo|wineserver) ' "$CALLS"; then exit 1; fi
 backups=("$launcher"/csp-launch.sh.bak.*)
 [[ ${#backups[@]} == 1 ]]
 echo 'ok: update repairs patches and previews, preserves configuration and skips repeated font caching'
+
+# Keep both executables intact. A partial archive must not replace the bundle.
+mkdir -p "$runtime/lib64"
+mv "$runtime/lib/wine" "$runtime/lib64/"
+: > "$CALLS"
+./install.sh --update -n > "$tmp/plan"
+ntdll="$runtime/lib64/wine/x86_64-unix/ntdll.so"
+rm "$ntdll"
+if ./install.sh --update &> "$tmp/error"; then exit 1; fi
+grep -Fq 'run --update-wine' "$tmp/error"
+./install.sh --update-wine -n > "$tmp/plan"
+[[ ! -s $CALLS && ! -e $ntdll ]]
+tar -cf "$archive" -C "$launcher" wine-11.4/bin wine-11.4/lib64
+pin_archive
+if "$tmp/install.sh" --update-wine &> "$tmp/error"; then exit 1; fi
+grep -Fq 'archive is missing' "$tmp/error"
+[[ -s $ft/lib32/libfreetype.so.6 ]]
+echo ELF > "$ntdll"
+tar -cf "$archive" -C "$launcher" wine-11.4
+pin_archive
+rm "$ntdll"
+"$tmp/install.sh" --update-wine > "$tmp/update"
+grep -Fq 'repairing incomplete Wine' "$tmp/update"
+[[ -s $ntdll ]]
+mv "$runtime/lib64/wine" "$runtime/lib/"
+echo 'ok: Wine repair restores missing ntdll.so from a complete lib64 archive only'
 
 icons="$XDG_DATA_HOME/icons/hicolor"
 entries="$XDG_DATA_HOME/applications"
@@ -484,7 +527,13 @@ PY
     echo 'ok: bundled wineboot, no Mono/Gecko prompts, single diagnostic with exit code'
     personal="$XDG_DATA_HOME/applications/My CLIP STUDIO PAINT profile.desktop"
     echo custom > "$personal"
-    (ulimit -Sn 1024; run_setup)
+    tar -cf "$archive" -C "$launcher" wine-11.4
+    pin_archive
+    kernel32="$runtime/lib/wine/x86_64-windows/kernel32.dll"
+    : > "$kernel32"
+    (ulimit -Sn 1024; cd "$tmp"; run_setup)
+    [[ -s $kernel32 ]]
+    grep -Fq 'Wine 11.4 extracted' "$tmp/boot"
     [[ $(grep -c '^REGEDIT4$' "$HOME/full.reg") == 2 ]]
     grep -Fxq '"concrt140"="native,builtin"' "$HOME/full.reg"
     grep -Fxq '"Version"="win10"' "$HOME/full.reg"
