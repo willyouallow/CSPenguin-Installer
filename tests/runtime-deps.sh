@@ -98,6 +98,20 @@ grep -q 'glibc.i686.*libc6:i386.*lib32-glibc' "$tmp/out"
 no_calls '^ldd .*(winex11.so|lib32/)|^sudo|^bad'
 echo 'ok: dry run and diagnostics without a 32-bit loader'
 
+profile="$WINEPREFIX/drive_c/users/test user"
+mkdir -p "$profile" "$HOME/docs"
+ln -s "$HOME/missing" "$profile/Desktop"
+ln -s "$HOME/docs" "$profile/Documents"
+printf '\ncheck_shell_folders\n' >> "$tmp/debug"
+DIAGNOSTICS=1 run debug
+grep -Fq 'Wine Desktop link has no accessible directory' "$tmp/out"
+if grep -Fq 'Wine Documents link' "$tmp/out"; then exit 1; fi
+[[ -L $profile/Desktop && ! -e $HOME/missing ]]
+mkdir "$HOME/missing"
+DIAGNOSTICS=1 run debug
+if grep -Fq 'link has no accessible directory' "$tmp/out"; then exit 1; fi
+echo 'ok: Save As diagnostics identify broken Wine folder links without changing them'
+
 chmod +x "$SYS/lib/ld-linux.so.2"
 for bits in 64 32; do echo ok > "$ft/lib$bits/libfreetype.so.6"; done
 run install

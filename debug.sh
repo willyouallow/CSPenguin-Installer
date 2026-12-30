@@ -22,6 +22,18 @@ check() {
     if [[ -e "$path" ]]; then ok "$label"; else warn "$label MISSING ($path)"; fi
 }
 
+check_shell_folders() {
+    local link
+    # A missing Desktop target can leave the Save As folder list empty even
+    # when the selected document directory is accessible.
+    for link in "$WINEPREFIX"/drive_c/users/*/{Desktop,Documents}; do
+        if [[ -L $link && ! -d $link ]]; then
+            warn "Wine ${link##*/} link has no accessible directory: $link"
+            info "check the link target or mount before reopening Save As"
+        fi
+    done
+}
+
 check_runtime_libs() {
     local label="$1" path="$2" deps missing
     if [[ ! -f $path ]]; then warn "$label MISSING ($path)"; return; fi
@@ -107,6 +119,7 @@ echo "[wineprefix]"
 if [[ -d "$WINEPREFIX" ]]; then
     ok "prefix found: $WINEPREFIX"
     check "CSP executable" "$CSP_EXE"
+    check_shell_folders
     check "dxvk.conf" "$WINEPREFIX/dxvk.conf"
     check "dcomp.dll (sys32)" "$SYS32/dcomp.dll"
     check "libwinpthread-1.dll (sys32)" "$SYS32/libwinpthread-1.dll"
