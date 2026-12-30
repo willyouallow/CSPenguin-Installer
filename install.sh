@@ -106,7 +106,7 @@ trap cleanup EXIT
 
 # paths
 _candidate="$(cd "$(dirname "${BASH_SOURCE[0]:-/}")" 2>/dev/null && pwd)"
-if [[ -d "$_candidate/patches" ]]; then
+if [[ -n "${BASH_SOURCE[0]:-}" && -d "$_candidate/patches" && ! "$_candidate" -ef "$DOWNLOAD_DIR" ]]; then
     SCRIPT_DIR="$_candidate"
 else
     SCRIPT_DIR="$DOWNLOAD_DIR"
@@ -117,6 +117,8 @@ WINEARCH=win64
 
 WINE_VERSION="11.4"
 WINE_URL="https://github.com/Kron4ek/Wine-Builds/releases/download/${WINE_VERSION}/wine-${WINE_VERSION}-amd64.tar.xz"
+# Kron4ek/Wine-Builds release asset digest for wine-11.4-amd64.tar.xz.
+WINE_SHA256=b98761339edb5cf9a3f622fa08de2d4b453ab96e2b5d8a612aa3687ea6ec523f
 FREETYPE_VERSION="2.13.2"
 FREETYPE_URL="https://archive.archlinux.org/packages/f/freetype2/freetype2-${FREETYPE_VERSION}-1-x86_64.pkg.tar.zst"
 FREETYPE32_URL="https://archive.archlinux.org/packages/l/lib32-freetype2/lib32-freetype2-${FREETYPE_VERSION}-1-x86_64.pkg.tar.zst"
@@ -159,24 +161,36 @@ run() {
 ASSET_REV=c2aeaabec75bfd7d05e0b07699ff6224ba71c3d3
 GH_RAW="https://raw.githubusercontent.com/$REPO/$ASSET_REV"
 
-fetch_asset() {
-    local rel="$1" dest="$2"
-    if [[ -f "$dest" && -s "$dest" ]]; then
-        return 0
-    fi
-    [[ $DRY_RUN -eq 1 ]] && return 0
-    mkdir -p "$(dirname "$dest")"
-    info "fetching $rel"
-    local tmp="${dest}.part"
-    wget -q -O "$tmp" "$GH_RAW/$rel" || { rm -f "$tmp"; die "failed to download $rel"; }
-    mv "$tmp" "$dest"
+# SHA-256 of the blobs at ASSET_REV. --update can also repair Wine 10.20.
+declare -A ASSET_SHA256=(
+    [patches/dcomp/dcomp.dll]=26a9da42f04c1bb122f024b89efbcc899c32e2681866887bd02571e1979daef4
+    [patches/dcomp/libwinpthread-1.dll]=6d1cc25ce73fbc57c14abab949d4a76c6994335d7287caa2790488bef922d676
+    [patches/fonts/wqy-microhei.ttc]=e4bca8df123ce01b104780f576ea1a58b9a5ff1662a91124b6d3180cb6c88212
+    [patches/thumbnailer/clip-thumbnailer]=bca4a1c02228ec6452d9c21265c2d1fa0d21e7079ce0e4dadd66abc7addcd521
+    [patches/x86_64-unix-wine11.4/winegstreamer.so]=429f33de256ede5d29724a3016f6ad88edebf6bc44706b0a028c932dc2cbd5ae
+    [patches/x86_64-windows-wine11.4/mfplat.dll]=7a242feb8be929df835ba7b9d2f27072e9c2fb0d67a02f1e3708c4b960ad6f32
+    [patches/x86_64-windows-wine11.4/mfreadwrite.dll]=aa1569aae6980c42ef5f890fa3400bd35f482c58003fdcf13601deec7cf9e5a3
+    [patches/x86_64-windows-wine11.4/winegstreamer.dll]=fcedf1688d57354a1e871f588a309901197b78d9839bce7b5cc51f1aa3e3ff4f
+    [patches/x86_64-unix-wine10.20/winegstreamer.so]=3688bfa982490000216e77059191fd6f3f176d905886f2eb5a643d52edb5a905
+    [patches/x86_64-windows-wine10.20/mfplat.dll]=0fa82750b528c463532dce6c91399a1a4746dd11e56c57b7f89d24fa2c19a75b
+    [patches/x86_64-windows-wine10.20/mfreadwrite.dll]=a9ddb9baa7d35e48eada1b9145b330643d67fc7487f44bdf0ae24a57f95a64f7
+    [patches/x86_64-windows-wine10.20/winegstreamer.dll]=2610c82bbb8ec28e58bc96e2bba24c573d28f801b302748475ea7399feaee63d
+)
+
+_sha256_matches() {
+    local sum
+    sum=$(sha256sum < "$1") || die "Cannot compute SHA-256 for $1"
+    [[ "${sum%% *}" == "$2" ]]
 }
 
-ensure_asset() {
-    local rel="$1" dest="$2"
-    if [[ ! -s "$dest" ]]; then
-        fetch_asset "$rel" "$dest"
-    fi
+# Allow local builds in a checkout. Keep downloaded replacements in the cache.
+fetch_asset() {
+    local rel="$1"
+    local -n asset_path="$2"
+    asset_path="$SCRIPT_DIR/$rel"
+    if [[ "$SCRIPT_DIR" != "$DOWNLOAD_DIR" && -s "$asset_path" ]]; then return 0; fi
+    asset_path="$DOWNLOAD_DIR/$rel${3:-}"
+    _try_fetch_patch "$rel" "$asset_path" || die "failed to download $rel"
 }
 
 # winetricks' cjkfonts pulls in a 112MB/28-face font (Source Han Sans >:C) that adds ~60s to every CSP startup. Swap it for something smaller to fix boot time. use --update to update your prefix.
@@ -189,8 +203,8 @@ install_cjk_font_fix() {
         return
     fi
 
-    local font_src="$SCRIPT_DIR/patches/fonts/$font_file"
-    ensure_asset "patches/fonts/$font_file" "$font_src"
+    local font_src
+    fetch_asset "patches/fonts/$font_file" font_src
     if [[ ! -f "$font_src" ]]; then
         warn "CJK font asset missing, skipping"
         return
@@ -481,7 +495,7 @@ _install_deps_pacman() {
 }
 
 _install_deps_dnf() {
-    local pkgs=(freetype.i686)
+    local pkgs=()
     command -v wget    >/dev/null 2>&1 || pkgs+=(wget)
     command -v curl    >/dev/null 2>&1 || pkgs+=(curl)
     command -v wmctrl  >/dev/null 2>&1 || pkgs+=(wmctrl)
@@ -490,7 +504,7 @@ _install_deps_dnf() {
     command -v file    >/dev/null 2>&1 || pkgs+=(file)
     command -v cabextract >/dev/null 2>&1 || pkgs+=(cabextract)
     _gst_ok          || pkgs+=(gstreamer1-tools gstreamer1-plugins-bad-free gstreamer1-plugins-good)
-    _pm_install "${pkgs[@]}"
+    if (( ${#pkgs[@]} )); then _pm_install "${pkgs[@]}"; fi
 }
 
 _install_deps_apt() {
@@ -549,19 +563,31 @@ _latest_kron4ek_wine() {
 }
 
 # ============================================================
-# fetch a patch file from local or remote
+# Missing optional patches are non-fatal. A bad digest always stops installation.
 # ============================================================
 _try_fetch_patch() {
-    local _dir="$1" _rel="$2" _file="$3"
-    [[ -f "$_dir/$_file" ]] && return 0
-    mkdir -p "$_dir"
-    local _tmp="${_dir}/${_file}.part"
-    if wget -q -O "$_tmp" "$GH_RAW/$_rel/$_file" 2>/dev/null; then
-        mv "$_tmp" "$_dir/$_file"
-        return 0
+    local rel="$1" dest="${2:-$DOWNLOAD_DIR/$1}" src expected
+    expected=${ASSET_SHA256[$rel]:-}
+    [[ -n "$expected" ]] || return 1
+    [[ $DRY_RUN -eq 1 ]] && return 0
+    if [[ -f "$dest" ]]; then
+        src="$dest"
+    else
+        mkdir -p "${dest%/*}" || return 1
+        info "fetching $rel"
+        src=$(mktemp "${dest}.part.XXXXXX") || return 1
+        if ! wget -q -O "$src" "$GH_RAW/$rel"; then
+            rm -f -- "$src"
+            return 1
+        fi
     fi
-    rm -f "$_tmp" 2>/dev/null
-    return 1
+    if ! _sha256_matches "$src" "$expected"; then
+        rm -f -- "$src"
+        die "$rel checksum mismatch (SHA-256); retry the download"
+    fi
+    if [[ "$src" != "$dest" ]]; then
+        mv -T -- "$src" "$dest" || die "failed to cache $rel"
+    fi
 }
 
 # ============================================================
@@ -569,6 +595,7 @@ _try_fetch_patch() {
 # ============================================================
 _extract_wine() {
     local _wine_tar="$1" stage candidate
+    _sha256_matches "$_wine_tar" "$WINE_SHA256" || die "Wine ${WINE_VERSION} checksum mismatch (SHA-256). Remove $_wine_tar and retry."
     info "extracting Wine ${WINE_VERSION}..."
     mkdir -p "$LAUNCHER_DIR"
     stage=$(mktemp -d "$LAUNCHER_DIR/.wine-extract.XXXXXX")
@@ -594,13 +621,15 @@ _extract_wine() {
 # ============================================================
 # bundle FreeType into WINE_DIR
 # ============================================================
-# map a missing freetype dependency (.so name) to the distro packages that
-# provide it (native + 32-bit variant)
-_freetype_dep_pkgs() {
+# Native and 32-bit packages, in that order. Install only the missing ABI.
+_runtime_dep_pkgs() {
     local lib="$1" pm="$2"
     case "$pm" in
         pacman)
             case "$lib" in
+                ld-linux.so.2)   echo "glibc lib32-glibc" ;;
+                libX11.so.6)     echo "libx11 lib32-libx11" ;;
+                libXext.so.6)    echo "libxext lib32-libxext" ;;
                 libz.so*)        echo "zlib lib32-zlib" ;;
                 libbz2.so*)      echo "bzip2 lib32-bzip2" ;;
                 libpng16.so*)    echo "libpng lib32-libpng" ;;
@@ -609,6 +638,9 @@ _freetype_dep_pkgs() {
             esac ;;
         dnf)
             case "$lib" in
+                ld-linux.so.2)   echo "glibc glibc.i686" ;;
+                libX11.so.6)     echo "libX11 libX11.i686" ;;
+                libXext.so.6)    echo "libXext libXext.i686" ;;
                 libz.so*)        echo "zlib zlib.i686" ;;
                 libbz2.so*)      echo "bzip2-libs bzip2-libs.i686" ;;
                 libpng16.so*)    echo "libpng libpng.i686" ;;
@@ -617,6 +649,9 @@ _freetype_dep_pkgs() {
             esac ;;
         apt)
             case "$lib" in
+                ld-linux.so.2)   echo "libc6 libc6:i386" ;;
+                libX11.so.6)     echo "libx11-6 libx11-6:i386" ;;
+                libXext.so.6)    echo "libxext6 libxext6:i386" ;;
                 libz.so*)        echo "zlib1g zlib1g:i386" ;;
                 libbz2.so*)      echo "libbz2-1.0 libbz2-1.0:i386" ;;
                 libpng16.so*)    echo "libpng16-16 libpng16-16:i386" ;;
@@ -626,100 +661,108 @@ _freetype_dep_pkgs() {
     esac
 }
 
-# unique list of the shared libraries the bundled FreeType cannot resolve
-_freetype_missing() {
-    ldd "$FREETYPE_DIR/lib64/libfreetype.so.6" "$FREETYPE_DIR/lib32/libfreetype.so.6" 2>/dev/null \
-        | grep "not found" \
-        | sed 's/^[[:space:]]*\([^ ]*\) => not found.*/\1/' \
-        | sort -u \
-        || true
+_install_runtime_deps() {
+    local missing="$1" pm bits lib native compat pkg pkgs=() answer add_i386=0
+    warn "missing Wine/FreeType dependencies: ${missing//$'\n'/, }"
+    if [[ $missing == *'32-bit libX11.so.6'* || $missing == *'32-bit libXext.so.6'* ]]; then
+        info "32-bit winex11.so needs these X11 libraries to display the CSP installer"
+    fi
+    pm=$(_detect_pm)
+    [[ ! -e /run/ostree-booted ]] || pm=dnf
+    while read -r bits lib; do
+        read -r native compat <<< "$(_runtime_dep_pkgs "${lib##*/}" "$pm")"
+        pkg=$native
+        [[ $bits != 32-bit ]] || pkg=$compat
+        [[ -n $pkg && " ${pkgs[*]} " != *" $pkg "* ]] || continue
+        pkgs+=("$pkg")
+    done <<< "$missing"
+    (( ${#pkgs[@]} )) || die "install the missing libraries for your distribution, then re-run the installer"
+    info "required packages: ${pkgs[*]}"
+    if [[ -e /run/ostree-booted ]]; then
+        die "install ${pkgs[*]} using your image's package manager, then re-run the installer"
+    fi
+    if [[ $pm == apt && " ${pkgs[*]} " == *':i386 '* ]] && ! dpkg --print-foreign-architectures | grep -Fxq i386; then
+        add_i386=1
+        info "this will also enable i386 and refresh the apt package index"
+    fi
+    if ! read -rp "  install these packages automatically? [y/N]: " answer </dev/tty || [[ ! $answer =~ ^[Yy]$ ]]; then
+        die "install ${pkgs[*]} manually, then re-run the installer"
+    fi
+    if (( add_i386 )); then
+        sudo dpkg --add-architecture i386 || die "could not enable i386 packages"
+        sudo apt update || die "could not refresh the apt package index"
+    fi
+    _pm_install "${pkgs[@]}" || die "could not install ${pkgs[*]}"
 }
 
-# copy-pasteable fix command for the given libs
-_freetype_fix_hint() {
-    local pm="$1"; shift
-    local prefix pkgs=() lib _pair _bits
-    case "$pm" in
-        pacman) prefix="sudo pacman -S" ;;
-        dnf)    prefix="sudo dnf install" ;;
-        apt)    prefix="sudo dpkg --add-architecture i386 && sudo apt update && sudo apt install" ;;
-        *)      return ;;
-    esac
-    for lib in "$@"; do
-        _pair=$(_freetype_dep_pkgs "$lib" "$pm")
-        [[ -n "$_pair" ]] || continue
-        read -r -a _bits <<< "$_pair"
-        [[ ${#_bits[@]} -ge 2 ]] || continue
-        pkgs+=("${_bits[1]}")
-    done
-    [[ ${#pkgs[@]} -gt 0 ]] || return
-    printf 'install the 32-bit libraries, for example:\n    %s %s\n' "$prefix" "${pkgs[*]}"
+# Without this loader, ldd can report 'not a dynamic executable' for 32-bit libraries.
+_ensure_wine_loader() {
+    [[ -x /lib/ld-linux.so.2 ]] && return 0
+    _install_runtime_deps '32-bit /lib/ld-linux.so.2'
+    [[ -x /lib/ld-linux.so.2 ]] || die "32-bit Wine loader /lib/ld-linux.so.2 is still missing"
 }
 
-# some distros ship a library under a different soname than the Arch-built
-# FreeType expects (e.g. Fedora ships libbz2.so.1, FreeType wants libbz2.so.1.0).
-# if the real file exists on disk, link the expected name to it.
-_freetype_fix_symlink() {
-    local lib="$1"
-    local base="${lib%.so*}.so"
-    local real target
-    while IFS= read -r real; do
-        [[ -f "$real" ]] || continue
-        target="${real%/*}/$lib"
-        [[ -e "$target" ]] && continue
-        info "linking ${target##*/} -> $(basename "$real")"
-        sudo ln -s "$(basename "$real")" "$target" 2>/dev/null || true
-    done < <(find /usr/lib /usr/lib32 /usr/lib64 /lib /lib32 /lib64 -maxdepth 1 -name "$base.*" -type f 2>/dev/null)
-}
-
-# ensure the bundled FreeType can resolve its dependencies, installing the
-# missing 32-bit libraries when possible; dies with a fix hint if not
-_freetype_resolve() {
-    local _missing _pkgs=() _libs=() _lib _pair _pm _hint
-    _missing=$(_freetype_missing)
-    [[ -n "$_missing" ]] || return 0
-    if [[ $DRY_RUN -eq 1 ]]; then
-        info "FreeType needs extra libraries (dry run, not installing): $(tr '\n' ' ' <<< "$_missing")"
+# Fedora's libbz2.so.1 is compatible with the Arch FreeType build. Keep the
+# alias private to this bundle; never guess a replacement for other SONAMEs.
+_freetype_link_bz2() {
+    local bits="$1" real target="$FREETYPE_DIR/lib$1/libbz2.so.1.0"
+    [[ ! -e $target || -L $target ]] || return 1
+    for real in /usr/lib{64,32,}/libbz2.so.1 /lib{64,32,}/libbz2.so.1; do
+        [[ -f $real && $(LC_ALL=C file -Lb -- "$real") == "ELF $bits-bit "* ]] || continue
+        ln -sfnT -- "$real" "$target" || die "could not create $target" >&2
+        info "linked $target -> $real" >&2
         return 0
-    fi
-    _pm="$(_detect_pm)"
-    [[ "$_pm" != "unknown" ]] || die "bundled FreeType is missing dependencies: $(tr '\n' ' ' <<< "$_missing")
-install the missing 32-bit libraries for your distribution, then re-run the installer"
-    while IFS= read -r _lib; do
-        read -r -a _pair <<< "$(_freetype_dep_pkgs "$_lib" "$_pm")"
-        _pkgs+=("${_pair[@]}")
-    done <<< "$_missing"
-    if [[ ${#_pkgs[@]} -gt 0 ]]; then
-        info "installing FreeType dependencies: ${_pkgs[*]}"
-        if [[ "$_pm" == "apt" ]]; then
-            sudo dpkg --add-architecture i386 2>/dev/null || true
-            sudo apt update 2>/dev/null || true
-        fi
-        _pm_install "${_pkgs[@]}" || true
-    fi
-    _missing=$(_freetype_missing)
-    if [[ -n "$_missing" ]]; then
-        while IFS= read -r _lib; do
-            _freetype_fix_symlink "$_lib"
-        done <<< "$_missing"
-        _missing=$(_freetype_missing)
-    fi
-    if [[ -n "$_missing" ]]; then
-        mapfile -t _libs <<< "$_missing"
-        _hint=$(_freetype_fix_hint "$_pm" "${_libs[@]}" || true)
-        if [[ -n "$_hint" ]]; then
-            die "bundled FreeType is still missing dependencies: $(tr '\n' ' ' <<< "$_missing")
+    done
+    return 1
+}
 
-$_hint
-then re-run the installer"
-        else
-            die "bundled FreeType is still missing dependencies: $(tr '\n' ' ' <<< "$_missing")
-install the missing 32-bit libraries for your distribution, then re-run the installer"
-        fi
+_ldd_missing() {
+    local deps
+    if ! deps=$(LC_ALL=C ldd "$2" 2>&1); then
+        warn "could not check $2: $deps" >&2
     fi
+    awk -v bits="$1" '$2 == "=>" && $3 == "not" && $4 == "found" {print bits "-bit", $1}' <<< "$deps"
+}
+
+_runtime_missing() {
+    local bits so missing
+    for bits in 64 32; do
+        so="$FREETYPE_DIR/lib$bits/libfreetype.so.6"
+        missing=$(_ldd_missing "$bits" "$so")
+        if grep -Fxq "$bits-bit libbz2.so.1.0" <<< "$missing" && _freetype_link_bz2 "$bits"; then
+            _ldd_missing "$bits" "$so"
+        elif [[ -n $missing ]]; then
+            printf '%s\n' "$missing"
+        fi
+    done
+    for so in "$WINE_DIR"/{lib,lib32}/wine/i386-unix/winex11.so; do
+        [[ -f $so ]] || continue
+        _ldd_missing 32 "$so" | awk '$2 == "libX11.so.6" || $2 == "libXext.so.6"'
+        break
+    done
+}
+
+_freetype_resolve() {
+    local missing dir dirs=()
+    # Use the same search path for ldd, wineboot, winetricks and the installer.
+    # An empty entry would put the current working directory on the path.
+    IFS=':;' read -r -a dirs <<< "${LD_LIBRARY_PATH:-}"
+    LD_LIBRARY_PATH="$FREETYPE_DIR/lib64:$FREETYPE_DIR/lib32"
+    for dir in "${dirs[@]}"; do
+        [[ -z $dir || $dir == "$FREETYPE_DIR/lib64" || $dir == "$FREETYPE_DIR/lib32" ]] || LD_LIBRARY_PATH+=":$dir"
+    done
+    export LD_LIBRARY_PATH
+
+    missing=$(_runtime_missing)
+    [[ -n $missing ]] || return 0
+    _install_runtime_deps "$missing"
+    missing=$(_runtime_missing)
+    [[ -z $missing ]] || die "still missing Wine/FreeType dependencies: ${missing//$'\n'/, }"
 }
 
 _bundle_freetype() {
+    if (( DRY_RUN )); then ok "FreeType ${FREETYPE_VERSION} (dry run)"; return; fi
+    _ensure_wine_loader  # --update and --update-wine skip the dependencies step
     if [[ -s "$FREETYPE_DIR/lib64/libfreetype.so.6" && -s "$FREETYPE_DIR/lib32/libfreetype.so.6" ]]; then
         _freetype_resolve
         ok "FreeType ${FREETYPE_VERSION} (already bundled)"
@@ -900,10 +943,9 @@ _copy_patch() {
 }
 
 _install_runtime_patches() {
-    local dcomp="$SCRIPT_DIR/patches/dcomp/dcomp.dll"
-    local pthread="$SCRIPT_DIR/patches/dcomp/libwinpthread-1.dll"
-    ensure_asset "patches/dcomp/dcomp.dll" "$dcomp"
-    ensure_asset "patches/dcomp/libwinpthread-1.dll" "$pthread"
+    local dcomp pthread
+    fetch_asset "patches/dcomp/dcomp.dll" dcomp
+    fetch_asset "patches/dcomp/libwinpthread-1.dll" pthread
     [[ -s "$dcomp" && -s "$pthread" ]] || die "missing dcomp.dll or libwinpthread-1.dll"
     mkdir -p "$SYS32" "$LAUNCHER_DIR"
     _copy_patch "$dcomp" "$LAUNCHER_DIR/dcomp.dll"
@@ -915,23 +957,21 @@ _install_runtime_patches() {
 }
 
 _install_patches() {
-    local _patches_win="$SCRIPT_DIR/patches/x86_64-windows-wine${WINE_VERSION}"
-    local _patches_unix="$SCRIPT_DIR/patches/x86_64-unix-wine${WINE_VERSION}"
+    local win="patches/x86_64-windows-wine${WINE_VERSION}" unix="patches/x86_64-unix-wine${WINE_VERSION}"
+    local _patches_win="$SCRIPT_DIR/$win" _patches_unix="$SCRIPT_DIR/$unix"
 
-    if [[ ! -f "$_patches_win/mfplat.dll" ]] ||
+    if [[ "$SCRIPT_DIR" == "$DOWNLOAD_DIR" ]] ||
+       [[ ! -f "$_patches_win/mfplat.dll" ]] ||
        [[ ! -f "$_patches_win/mfreadwrite.dll" ]] ||
        [[ ! -f "$_patches_win/winegstreamer.dll" ]] ||
        [[ ! -f "$_patches_unix/winegstreamer.so" ]]; then
-        # try to fetch the exact version from remote
-        local _fallback="$DOWNLOAD_DIR/patches/x86_64-windows-wine${WINE_VERSION}"
-        if _try_fetch_patch "$_fallback" "patches/x86_64-windows-wine${WINE_VERSION}" "mfplat.dll" &&
-           _try_fetch_patch "$_fallback" "patches/x86_64-windows-wine${WINE_VERSION}" "mfreadwrite.dll" &&
-           _try_fetch_patch "$_fallback" "patches/x86_64-windows-wine${WINE_VERSION}" "winegstreamer.dll"; then
-            _patches_win="$_fallback"
-            local _ufallback="$DOWNLOAD_DIR/patches/x86_64-unix-wine${WINE_VERSION}"
-            _try_fetch_patch "$_ufallback" "patches/x86_64-unix-wine${WINE_VERSION}" "winegstreamer.so" || true
-            _patches_unix="$_ufallback"
+        if ! _try_fetch_patch "$win/mfplat.dll" || ! _try_fetch_patch "$win/mfreadwrite.dll" ||
+           ! _try_fetch_patch "$win/winegstreamer.dll" || ! _try_fetch_patch "$unix/winegstreamer.so"; then
+            warn "exact patches not available for Wine ${WINE_VERSION}; video export may not work"
+            return
         fi
+        _patches_win="$DOWNLOAD_DIR/$win"
+        _patches_unix="$DOWNLOAD_DIR/$unix"
     fi
 
     local _ok=0
@@ -1159,13 +1199,13 @@ if [[ $UPDATE_ONLY -eq 1 ]]; then
     if (( DRY_RUN )); then
         ok "registry, DXVK, fonts, FreeType, Gecko and patches (dry run)"
     else
+        _bundle_freetype
         run wine reg add "HKCU\\Software\\Wine\\WineDbg" /v ShowCrashDialog /t REG_DWORD /d 0 /f || true
         run wine reg add "HKLM\\System\\CurrentControlSet\\Services\\PlugPlay" /v Start /t REG_DWORD /d 4 /f || true
         run wine reg add "HKLM\\System\\CurrentControlSet\\Services\\WineBus" /v Start /t REG_DWORD /d 4 /f || true
         _ensure_dxvk_config
         ok "registry + dxvk.conf"
         install_cjk_font_fix
-        _bundle_freetype
         _install_gecko
         _install_runtime_patches
     fi
@@ -1283,6 +1323,7 @@ if [[ ${#_missing[@]} -gt 0 ]]; then
     fi
 fi
 
+if (( ! DRY_RUN )); then _ensure_wine_loader; fi
 ok "dependencies"
 
 # [2/7] downloads
@@ -1735,18 +1776,9 @@ fi
 update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
 gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
 
-THUMBNAILER_SRC="$SCRIPT_DIR/patches/thumbnailer/clip-thumbnailer"
+# Avoid silently reusing the old, unversioned helper cached by curl installs.
+fetch_asset "patches/thumbnailer/clip-thumbnailer" THUMBNAILER_SRC "-$ASSET_REV"
 THUMBNAILER_BIN="$HOME/.local/bin/clip-thumbnailer"
-if [[ "$SCRIPT_DIR" == "$DOWNLOAD_DIR" || ! -s "$THUMBNAILER_SRC" ]]; then
-    # Avoid silently reusing the old, unversioned helper cached by curl installs.
-    THUMBNAILER_SRC="$DOWNLOAD_DIR/patches/thumbnailer/clip-thumbnailer-$ASSET_REV"
-    ensure_asset "patches/thumbnailer/clip-thumbnailer" "$THUMBNAILER_SRC"
-    _thumb_sha=bca4a1c02228ec6452d9c21265c2d1fa0d21e7079ce0e4dadd66abc7addcd521
-    if ! printf '%s  %s\n' "$_thumb_sha" "$THUMBNAILER_SRC" | sha256sum --check --status; then
-        rm -f -- "$THUMBNAILER_SRC"
-        die "thumbnailer checksum mismatch; retry the download"
-    fi
-fi
 
 mkdir -p "$HOME/.local/bin"
 if [[ ! -x "$THUMBNAILER_BIN" ]] || ! cmp -s "$THUMBNAILER_SRC" "$THUMBNAILER_BIN"; then

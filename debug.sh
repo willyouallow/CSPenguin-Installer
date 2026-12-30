@@ -3,7 +3,9 @@ WINEPREFIX="${WINEPREFIX:-$HOME/.wine-csp}"
 LAUNCHER_DIR="$HOME/.local/share/cspenguin"
 LAUNCH_SCRIPT="$LAUNCHER_DIR/csp-launch.sh"
 WINE_VERSION=$(grep -m1 -oE 'wine-[0-9]+\.[0-9]+' "$LAUNCH_SCRIPT" 2>/dev/null | head -1)
-WINE_BIN="$LAUNCHER_DIR/${WINE_VERSION:-wine-11.4}/bin/wine"
+WINE_DIR="$LAUNCHER_DIR/${WINE_VERSION:-wine-11.4}"
+WINE_BIN="$WINE_DIR/bin/wine"
+FREETYPE_DIR="$WINE_DIR/lib/freetype2-2.13.2"
 SYS32="$WINEPREFIX/drive_c/windows/system32"
 CSP_EXE="$WINEPREFIX/drive_c/Program Files/CELSYS/CLIP STUDIO 1.5/CLIP STUDIO PAINT/CLIPStudioPaint.exe"
 
@@ -18,6 +20,27 @@ indent() {
 check() {
     local label="$1" path="$2"
     if [[ -e "$path" ]]; then ok "$label"; else warn "$label MISSING ($path)"; fi
+}
+
+check_runtime_libs() {
+    local label="$1" path="$2" deps missing
+    if [[ ! -f $path ]]; then warn "$label MISSING ($path)"; return; fi
+    if ! deps=$(LC_ALL=C LD_LIBRARY_PATH="$_wine_libs" ldd "$path" 2>&1); then
+        warn "cannot check $label: $deps"
+        return
+    fi
+    missing=$(awk '$2 == "=>" && $3 == "not" && $4 == "found" {print $1}' <<< "$deps")
+    if [[ -z $missing ]]; then ok "$label dependencies"; return; fi
+    warn "$label missing dependencies: ${missing//$'\n'/, }"
+    if [[ $missing == *libbz2.so.1.0* ]]; then
+        info "run install.sh --update to check for a compatible libbz2.so.1 and link it inside the FreeType bundle"
+    fi
+    if [[ $missing == *libX11.so.6* ]]; then
+        info "32-bit X11: libX11.i686 (Fedora), libx11-6:i386 (Debian/Ubuntu), lib32-libx11 (Arch)"
+    fi
+    if [[ $missing == *libXext.so.6* ]]; then
+        info "32-bit Xext: libXext.i686 (Fedora), libxext6:i386 (Debian/Ubuntu), lib32-libxext (Arch)"
+    fi
 }
 
 echo ""
@@ -40,9 +63,27 @@ fi
 
 echo ""
 echo "[bundled wine]"
+_wine_libs="$FREETYPE_DIR/lib64:$FREETYPE_DIR/lib32"
+IFS=':;' read -r -a _dirs <<< "${LD_LIBRARY_PATH:-}"
+for _dir in "${_dirs[@]}"; do
+    [[ -z $_dir || $_dir == "$FREETYPE_DIR/lib64" || $_dir == "$FREETYPE_DIR/lib32" ]] || _wine_libs+=":$_dir"
+done
+if [[ ! -x /lib/ld-linux.so.2 ]]; then
+    warn "32-bit loader MISSING (/lib/ld-linux.so.2); cannot check 32-bit libraries"
+    info "install glibc.i686 (Fedora), libc6:i386 (Debian/Ubuntu) or lib32-glibc (Arch)"
+else
+    ok "32-bit loader /lib/ld-linux.so.2"
+    _x11="$WINE_DIR/lib/wine/i386-unix/winex11.so"
+    [[ -f $_x11 ]] || _x11="$WINE_DIR/lib32/wine/i386-unix/winex11.so"
+    # This driver imports Wine's own ntdll.so and win32u.so alongside X11.
+    _wine_libs="${_x11%/*}:$_wine_libs" check_runtime_libs "32-bit winex11.so" "$_x11"
+    check_runtime_libs "32-bit FreeType" "$FREETYPE_DIR/lib32/libfreetype.so.6"
+fi
+check_runtime_libs "64-bit FreeType" "$FREETYPE_DIR/lib64/libfreetype.so.6"
 if [[ -x "$WINE_BIN" ]]; then
-    _ver="$("$WINE_BIN" --version 2>/dev/null)"
-    if echo "$_ver" | grep -qi 'staging'; then
+    if ! _ver=$(LD_LIBRARY_PATH="$_wine_libs" "$WINE_BIN" --version 2>&1); then
+        warn "cannot run bundled Wine: $_ver"
+    elif echo "$_ver" | grep -qi 'staging'; then
         warn "version: $_ver (staging detected — should be plain wine-11.4)"
     else
         ok "version: $_ver"

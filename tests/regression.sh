@@ -13,12 +13,17 @@ export CALLS="$tmp/calls"
 unset WAYLAND_DISPLAY MAGIC
 mkdir -p "$tmp/bin" "$HOME" "$XDG_RUNTIME_DIR"
 cd "$root"
+# The runtime libraries in this suite are placeholders. runtime-deps.sh tests ldd.
+ln -s /usr/bin/true "$tmp/bin/ldd"
 for cmd in sudo curl wget systemctl qdbus dbus-send kbuildsycoca5 kbuildsycoca6 \
            fc-cache update-mime-database update-desktop-database gtk-update-icon-cache \
            gst-inspect-1.0 wine wineserver winetricks; do
     cat > "$tmp/bin/$cmd" <<'EOF'
 #!/bin/bash
 echo "${0##*/} $*" >> "$CALLS"
+if [[ ${0##*/} == wget && -n ${TEST_ASSET_URL:-} && $2 == -O && $4 == "$TEST_ASSET_URL" ]]; then
+    exec cp -- "$TEST_ASSET_BODY" "$3"
+fi
 case ${0##*/} in
     wget|sudo|curl|wine|wineserver|winetricks|gst-inspect-1.0) exit 1 ;;
 esac
@@ -81,12 +86,23 @@ echo 'ok: update previews leave the prefix, runtime and cache untouched'
 mv "$runtime/bin/wineserver" "$tmp/server"
 archive="$XDG_CACHE_HOME/csp-install/wine-11.4-amd64.tar.xz"
 echo broken > "$archive"
+if ./install.sh --update-wine &> "$tmp/error"; then exit 1; fi
+grep -Fq 'Wine 11.4 checksum mismatch (SHA-256)' "$tmp/error"
+if grep -Fq 'extracting Wine' "$tmp/error"; then exit 1; fi
+[[ -x "$runtime/bin/wine" && -f "$ft/lib32/libfreetype.so.6" ]]
+
+# Pin each test fixture in a disposable script so we still exercise tar and
+# the executable checks after the digest has passed.
 for kind in corrupt partial; do
+    expected='Cannot extract'
     if [[ $kind == partial ]]; then
         tar -cf "$archive" -C "$launcher" wine-11.4/bin/wine
+        expected='missing wine or wineserver'
     fi
-    if ./install.sh --update-wine &> "$tmp/error"; then exit 1; fi
-    grep -Eq 'Cannot extract|missing wine or wineserver' "$tmp/error"
+    sum=$(sha256sum < "$archive")
+    sed "s/^WINE_SHA256=.*/WINE_SHA256=${sum%% *}/" install.sh > "$tmp/fixture.sh"
+    if bash "$tmp/fixture.sh" --update-wine &> "$tmp/error"; then exit 1; fi
+    grep -Fq "$expected" "$tmp/error"
     [[ -x "$runtime/bin/wine" && -f "$ft/lib32/libfreetype.so.6" ]]
 done
 mv "$tmp/server" "$runtime/bin/wineserver"
@@ -112,11 +128,50 @@ backups=("$launcher"/csp-launch.sh.bak.*)
 [[ ${#backups[@]} == 1 ]]
 echo 'ok: update repairs patches and previews, preserves configuration and skips repeated font caching'
 
-# Standalone (curl | bash) updates must not reinstall a cached older helper.
+# Standalone (curl | bash) updates must verify even a complete cache.
 cache="$XDG_CACHE_HOME/csp-install"
 mkdir -p "$cache/patches/thumbnailer"
-cp -R patches/{dcomp,fonts,x86_64-*-wine11.4} "$cache/patches/"
+assets=(patches/dcomp/{dcomp,libwinpthread-1}.dll patches/fonts/wqy-microhei.ttc
+        patches/x86_64-windows-wine11.4/{mfplat,mfreadwrite,winegstreamer}.dll
+        patches/x86_64-unix-wine11.4/winegstreamer.so)
+cp --parents "${assets[@]}" "$cache/"
 rev=$(sed -n 's/^ASSET_REV=//p' install.sh)
+for rel in "${assets[@]}"; do
+    case $rel in
+        *.ttc) target="$WINEPREFIX/drive_c/windows/Fonts/${rel##*/}" ;;
+        *.so) target="$runtime/lib/wine/x86_64-unix/${rel##*/}" ;;
+        *.dll) target="$sys32/${rel##*/}" ;;
+    esac
+    echo corrupt > "$cache/$rel"
+    if bash -s -- -u < install.sh &> "$tmp/error"; then exit 1; fi
+    grep -Fq "$rel checksum mismatch (SHA-256)" "$tmp/error"
+    cmp "$rel" "$target"
+    cp "$rel" "$cache/$rel"
+done
+echo 'ok: standalone update rejects corrupt cached DLLs, shared library and font before copying'
+
+# A bad download of the last optional patch must abort before copying the set.
+rel=patches/x86_64-unix-wine11.4/winegstreamer.so
+url="https://raw.githubusercontent.com/willyouallow/CSPenguin-Installer/$rev/$rel"
+rm "$cache/$rel" "$sys32/mfplat.dll"
+echo corrupt > "$tmp/bad-download"
+if TEST_ASSET_URL="$url" TEST_ASSET_BODY="$tmp/bad-download" bash -s -- -u < install.sh &> "$tmp/error"; then exit 1; fi
+grep -Fq "$rel checksum mismatch (SHA-256)" "$tmp/error"
+[[ ! -e "$cache/$rel" && ! -e "$sys32/mfplat.dll" ]]
+cmp "$rel" "$runtime/lib/wine/x86_64-unix/winegstreamer.so"
+
+# Local builds are allowed; missing checkout files still use verified downloads.
+mkdir -p "$tmp/checkout/patches/dcomp"
+cp install.sh "$tmp/checkout/"
+echo 'local build' > "$tmp/checkout/patches/dcomp/dcomp.dll"
+cp patches/thumbnailer/clip-thumbnailer "$cache/patches/thumbnailer/clip-thumbnailer-$rev"
+TEST_ASSET_URL="$url" TEST_ASSET_BODY="$rel" bash "$tmp/checkout/install.sh" -u > "$tmp/update"
+[[ $(<"$sys32/dcomp.dll") == 'local build' && ! -e "$tmp/checkout/$rel" ]]
+cmp "$rel" "$cache/$rel"
+cmp patches/x86_64-windows-wine11.4/mfplat.dll "$sys32/mfplat.dll"
+echo 'ok: bad patch download stops the set; verified fallback and local builds work'
+
+# Standalone updates must not reinstall a cached older helper.
 helper="$cache/patches/thumbnailer/clip-thumbnailer"
 echo outdated > "$helper"
 echo corrupt > "$helper-$rev"
