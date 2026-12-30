@@ -1,0 +1,133 @@
+"""Exercise the generated dialog helper on a private Weston/Xwayland display."""
+
+import mmap
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+
+
+def probe():
+    print('Weston ready', flush=True)
+    try:
+        from Xlib import X, Xatom, display
+    except ImportError:
+        return print('skip: python-xlib unavailable')
+
+    # Rootful Xwayland needs no window manager. Only this sandbox can connect.
+    server = subprocess.Popen(['Xwayland', '-shm', '-extension', 'GLX', '-ac',
+                               '-nolisten', 'tcp', '-displayfd', '1'], stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL)
+    number = server.stdout.readline().strip()
+    if not number:
+        return print('skip: Xwayland failed to start')
+    os.environ['DISPLAY'] = f':{int(number)}'
+    d = display.Display()
+    root = d.screen().root
+    mask = X.FocusChangeMask | X.ButtonPressMask | X.ButtonReleaseMask
+    root.change_attributes(event_mask=mask)
+    desktop = root.create_window(0, 0, 640, 480, 0, X.CopyFromParent, event_mask=mask)
+    desktop.set_wm_class('desktop', 'explorer.exe')
+    desktop.map()
+
+    def window(kind='DIALOG', owner=None, pid=os.getpid()):
+        w = desktop.create_window(0, 0, 320, 240, 0, X.CopyFromParent, event_mask=mask)
+        w.set_wm_class('paint', 'CLIPStudioPaint.exe')
+        w.change_property(d.intern_atom('_NET_WM_PID'), Xatom.CARDINAL, 32, [pid])
+        w.change_property(d.intern_atom('_NET_WM_WINDOW_TYPE'), Xatom.ATOM, 32,
+                          [d.intern_atom('_NET_WM_WINDOW_TYPE_' + kind)])
+        if owner:
+            w.set_wm_transient_for(owner)
+            w.change_property(d.intern_atom('_NET_WM_STATE'), Xatom.ATOM, 32,
+                              [d.intern_atom('_NET_WM_STATE_MODAL')])
+        w.map()
+        return w
+
+    main = window('NORMAL')
+    main.set_wm_name('CLIP STUDIO PAINT')
+    modal = window(owner=main)
+    tool = window('UTILITY', main)
+    orphan = window()
+    main.configure(stack_mode=X.Above)
+    # The first window in the top-down scan claims Xwayland's PID, which lacks the exe mapping.
+    foreign = window(owner=main, pid=server.pid)
+    desktop.set_input_focus(X.RevertToParent, X.CurrentTime)
+    main.warp_pointer(50, 50)
+    d.sync()
+    while d.pending_events():
+        d.next_event()
+
+    source = Path('/install.sh').read_text().split("<<'PYEOF'\n", 1)[1].split('\nPYEOF\n', 1)[0]
+    Path('csp-dialogs.py').write_text(source)
+    exe = Path('CLIPStudioPaint.exe')
+    exe.write_bytes(b'MZ')
+
+    def expect_stack(expected):
+        deadline = time.monotonic() + 3
+        while (stack := desktop.query_tree().children) != expected:
+            assert helper.poll() is None, 'helper exited early'
+            assert time.monotonic() < deadline, (stack, expected)
+            time.sleep(0.01)
+        assert d.get_input_focus().focus == desktop, 'helper stole focus'
+        assert helper.poll() is None, 'helper exited before main window destruction'
+
+    with exe.open('rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ):
+        helper = subprocess.Popen([sys.executable, '-I', 'csp-dialogs.py', exe])
+        expect_stack([tool, orphan, main, modal, foreign])
+        main.configure(stack_mode=X.Above)
+        expect_stack([tool, orphan, foreign, main, modal])
+        nested = window(owner=modal)
+        main.configure(stack_mode=X.Above)
+        expect_stack([tool, orphan, foreign, main, modal, nested])
+        nested.unmap()
+        main.configure(stack_mode=X.Above)
+        expect_stack([tool, orphan, foreign, nested, main, modal])
+        main.destroy()
+        d.sync()
+        assert helper.wait(timeout=3) == 0, 'helper failed on main window destruction'
+        while d.pending_events():
+            event = d.next_event()
+            assert event.type not in (X.FocusIn, X.FocusOut, X.ButtonPress, X.ButtonRelease), event
+        # A stale user.reg after winecfg may still indicate a virtual desktop.
+        desktop.destroy()
+        native = root.create_window(0, 0, 320, 240, 0, X.CopyFromParent)
+        native.set_wm_class('paint', 'CLIPStudioPaint.exe')
+        native.set_wm_name('CLIP STUDIO PAINT')
+        native.change_property(d.intern_atom('_NET_WM_PID'), Xatom.CARDINAL, 32, [os.getpid()])
+        native.map()
+        d.sync()
+        subprocess.run(helper.args, timeout=3, check=True)
+    print('ok: Paint dialog stacking, focus, clicks and helper exit')
+
+
+def run():
+    for dep in ('bwrap', 'weston', 'Xwayland', 'python3'):
+        if not shutil.which(dep):
+            return print(f'skip: {dep} unavailable')
+    installer = (Path(__file__).resolve().parents[1] / 'install.sh').resolve(strict=True)
+    # Private PID and network namespaces isolate /proc and abstract X sockets.
+    cmd = ['bwrap', '--unshare-all', '--new-session', '--die-with-parent',
+           '--ro-bind', '/usr', '/usr', '--symlink', 'usr/bin', '/bin',
+           '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib64', '/lib64',
+           '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp', '--chdir', '/tmp',
+           '--perms', '0700', '--dir', '/tmp/run', '--perms', '1777', '--dir', '/tmp/.X11-unix',
+           '--ro-bind', __file__, '/dialogs.py', '--ro-bind', installer, '/install.sh',
+           '--', 'weston', '--no-config', '--backend=headless', '--renderer=pixman',
+           '--fake-seat', '--shell=kiosk-shell.so', '--', '/usr/bin/python3', '-I', '-c',
+           "import runpy; runpy.run_path('/dialogs.py')['probe']()"]
+    env = dict(PATH='/usr/bin', HOME='/tmp', XDG_RUNTIME_DIR='/tmp/run', LANG='C.UTF-8')
+    result = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                            text=True, timeout=15)
+    # Weston can exit successfully even if its child failed.
+    if result.returncode and not result.stdout:
+        return print('skip: cannot start isolated Weston:', result.stderr.strip().split('\n')[-1])
+    status = result.stdout.strip().split('\n')[-1]
+    if result.returncode or not status.startswith(('ok:', 'skip:')):
+        sys.exit(result.stderr or 'dialog test failed')
+    print(status)
+
+
+if __name__ == '__main__':
+    run()

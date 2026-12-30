@@ -55,8 +55,30 @@ cat > "$runtime/bin/wine" <<'EOF'
 #!/bin/bash
 echo "wine $*" >> "$CALLS"
 if [[ $1 == *CLIPStudioPaint.exe ]]; then
+    [[ $LD_LIBRARY_PATH != *: && $WINEDLLPATH != *: ]] || exit 97
+    printf '%s\n' "$#" "${@:2}" > "$HOME/args"
+    if [[ ${WAIT_HELPER:-0} == 1 ]]; then
+        for ((i=0; i<100; i++)); do
+            grep -q '^helper ' "$CALLS" && break
+            sleep 0.01
+        done
+    fi
+    if [[ ${TEST_WATCHER:-0} == mapped ]]; then
+        # Simulate Wine 11 starting Paint through a separate start.exe PID.
+        python3 -I - "$1" <<'PY'
+import mmap, os, sys, time
+from pathlib import Path
+with open(sys.argv[1], 'rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ):
+    (Path.home() / 'pid').write_text(str(os.getpid()))
+    for i in range(100):
+        if (Path.home() / 'fullscreen').exists():
+            sys.exit(19)
+        time.sleep(0.02)
+    sys.exit(98)
+PY
+        exit $?
+    fi
     echo "$$" > "$HOME/pid"
-    printf '%s\n' "$#" "${2:-}" > "$HOME/args"
     if [[ ${TEST_WATCHER:-0} == 1 ]]; then
         for ((i=0; i<100; i++)); do
             [[ ! -e "$HOME/fullscreen" ]] || exit 19
@@ -69,6 +91,7 @@ EOF
 cp "$tmp/bin/wineserver" "$runtime/bin/wineserver"
 cat > "$runtime/bin/winepath" <<'EOF'
 #!/bin/bash
+echo "winepath $*" >> "$CALLS"
 echo "Z:$2"
 EOF
 chmod +x "$runtime/bin/"*
@@ -115,7 +138,7 @@ grep -q 'custom launcher' "$launcher"/csp-launch.sh.bak.*
 cmp patches/dcomp/dcomp.dll "$sys32/dcomp.dll"
 cmp patches/x86_64-windows-wine11.4/mfplat.dll "$sys32/mfplat.dll"
 cmp patches/x86_64-unix-wine11.4/winegstreamer.so "$runtime/lib/wine/x86_64-unix/winegstreamer.so"
-grep -Fq "Exec=\"$launcher/csp-launch.sh\" %f" "$XDG_DATA_HOME/applications/clipstudiopaint.desktop"
+grep -Fq "Exec=\"$launcher/csp-launch.sh\" %F" "$XDG_DATA_HOME/applications/clipstudiopaint.desktop"
 unit="$XDG_CONFIG_HOME/systemd/user/csp-wineserver.service"
 grep -q '^Restart=on-failure$' "$unit"
 grep -Fq "ExecStartPost=-/usr/bin/nice -n 15 \"$launcher/csp-prewarm.sh\" %u" "$unit"
@@ -127,7 +150,7 @@ tools="$data/CLIPStudioPaintVer1_5_0/Tool"
 preview="$roaming/CELSYS/CLIPStudioPaint/1.5.0/CacheData"
 legacy="$profile/Documents/CELSYS/CLIPStudioCommon/MaterialDB"
 mkdir -p "$tools" "$preview/EBWebView" "$legacy" "$tmp/warm-test"
-touch "$preview/SubToolPreview.sqlite" "$preview/EBWebView/cache.db" "$tools/EditImageTool.todb" "$legacy/CatalogMaterial.cmdb"
+touch "$preview"/{SubToolPreview,PostScriptMap}.sqlite "$preview/EBWebView/cache.db" "$tools/EditImageTool.todb" "$legacy/CatalogMaterial.cmdb"
 ln -s "$preview/EBWebView/cache.db" "$tools/EditImageToolDownloadTool.dtdb"
 cat > "$tmp/warm-test/head" <<'EOF'
 #!/bin/bash
@@ -135,7 +158,20 @@ printf '%s\n' "$@" >> "$HOME/warmed"
 EOF
 chmod +x "$tmp/warm-test/head"
 PATH="$tmp/warm-test:/usr/bin" "$launcher/csp-prewarm.sh" 'test user'
-diff -u <(printf '%s\n' -q -c 8M -- "$preview/SubToolPreview.sqlite" "$tools/EditImageTool.todb" "$legacy/CatalogMaterial.cmdb") "$HOME/warmed"
+diff -u <(printf '%s\n' -q -c 8M -- "$tools/EditImageTool.todb" "$preview"/{SubToolPreview,PostScriptMap}.sqlite) "$HOME/warmed"
+mv "$data" "$data.bak"
+: > "$HOME/warmed"
+PATH="$tmp/warm-test:/usr/bin" "$launcher/csp-prewarm.sh" 'test user'
+grep -Fxq "$legacy/CatalogMaterial.cmdb" "$HOME/warmed"
+mv "$data.bak" "$data"
+for i in {1..9}; do
+    mkdir -p "$roaming/CELSYS/CLIPStudioPaint/$i/CacheData"
+    touch "$roaming/CELSYS/CLIPStudioPaint/$i/CacheData/SubToolPreview.sqlite"
+done
+: > "$HOME/warmed"
+PATH="$tmp/warm-test:/usr/bin" "$launcher/csp-prewarm.sh" 'test user'
+[[ $(grep -c '^/' "$HOME/warmed") == 8 ]]
+grep -Fxq "$tools/EditImageTool.todb" "$HOME/warmed"
 echo 'ok: bounded post-start preloading targets brush data, previews and legacy catalogs only'
 rm "$sys32/mfplat.dll" "$XDG_DATA_HOME/thumbnailers/clip.thumbnailer"
 : > "$CALLS"
@@ -213,6 +249,7 @@ EOF
 ln -s /usr/bin/false "$tmp/bin/wmctrl"
 chmod +x "$tmp/bin/xprop"
 file="$HOME/drawing 01.clip"
+printf '%s\n' '[Other]' '"Desktop"="Unrelated"' > "$WINEPREFIX/user.reg"
 "$launcher/csp-launch.sh" "$file"
 [[ $(<"$HOME/args") == $'2\nZ:'"$file" && $(grep -c '^xprop ' "$CALLS") == 1 ]]
 status=0
@@ -220,12 +257,63 @@ DISPLAY='' WINE_STATUS=17 "$launcher/csp-launch.sh" || status=$?
 [[ $status == 17 && $(<"$HOME/args") == 1 ]]
 echo 'ok: XWayland without a window list, filenames with spaces and Wine exit status'
 
+mkdir -p "$WINEPREFIX/dosdevices"
+ln -s ../drive_c "$WINEPREFIX/dosdevices/c:"
+ln -s / "$WINEPREFIX/dosdevices/z:"
+file="$HOME/Тест & 01.clip"
+: > "$CALLS"
+CSP_WINDOW_FIXES=0 "$launcher/csp-launch.sh" "$file"
+[[ $(<"$HOME/args") == $'2\nZ:'"${file//\//\\}" ]]
+if grep -Eq '^(winepath|xprop) ' "$CALLS"; then exit 1; fi
+: > "$CALLS"
+other="$HOME/100% #2.clip"
+DISPLAY='' "$launcher/csp-launch.sh" "$file" "relative drawing.clip" "$other"
+diff -u <(printf '%s\n' 4 "Z:${file//\//\\}" 'Z:relative drawing.clip' "Z:${other//\//\\}") "$HOME/args"
+[[ $(grep -c '^wine ' "$CALLS") == 1 && $(grep -c '^winepath ' "$CALLS") == 1 ]]
+echo 'ok: a mixed file selection reaches one Paint process with separate arguments'
+ln -s "$HOME" "$WINEPREFIX/dosdevices/d:"
+DISPLAY='' "$launcher/csp-launch.sh" "$file"
+grep -Fxq "winepath --windows $file" "$CALLS"
+rm "$WINEPREFIX/dosdevices/d:"
+DISPLAY='' "$launcher/csp-launch.sh" "$WINEPREFIX/drive_c/test.clip"
+grep -Fxq "winepath --windows $WINEPREFIX/drive_c/test.clip" "$CALLS"
+DISPLAY='' "$launcher/csp-launch.sh" 'relative.clip'
+grep -Fxq 'winepath --windows relative.clip' "$CALLS"
+"$launcher/csp-launch.sh" --winecfg
+grep -Fxq 'wine winecfg.exe' "$CALLS"
+grep -Fq "Exec=\"$launcher/csp-launch.sh\" --winecfg" "$XDG_DATA_HOME/applications/clipstudiopaint.desktop"
+echo 'ok: default Wine drives skip winepath; remapped drives, relative paths and winecfg use the bundle'
+
+if command -v python3 >/dev/null; then
+    printf '%s\n' '[Software\\Wine\\Explorer] 123' '"Desktop"="CSP"' > "$WINEPREFIX/user.reg"
+    # A missing python-xlib must leave the Wine exit status intact.
+    python3 -I -S "$launcher/csp-dialogs.py" "$csp"
+    : > "$CALLS"
+    cat > "$tmp/bin/python3" <<'EOF'
+#!/bin/bash
+echo "helper $*" >> "$CALLS"
+exit 0
+EOF
+    chmod +x "$tmp/bin/python3"
+    status=0
+    WAIT_HELPER=1 WINE_STATUS=13 "$launcher/csp-launch.sh" || status=$?
+    [[ $status == 13 ]]
+    grep -Fxq "helper -I $launcher/csp-dialogs.py $csp" "$CALLS"
+    CSP_WINDOW_FIXES=0 "$launcher/csp-launch.sh"
+    [[ $(grep -c '^helper ' "$CALLS") == 1 ]]
+    if grep -q '^xprop ' "$CALLS"; then exit 1; fi
+    rm "$tmp/bin/python3" "$WINEPREFIX/user.reg"
+    echo 'ok: virtual desktop helper is optional, follows the prefix and can be disabled'
+fi
+
 rm "$tmp/bin/wmctrl" "$HOME/pid"
 cat > "$tmp/bin/wmctrl" <<'EOF'
 #!/bin/bash
-if [[ $1 == -lp ]]; then
-    echo '0x25 0 1234567 host another application'
-    echo "0x26 0 $(cat "$HOME/pid") host CSP"
+if [[ $1 == -lpx ]]; then
+    echo '0x25 0 1234567 clipstudiopaint.exe.clipstudiopaint.exe host another prefix'
+    echo "0x27 0 $(cat "$HOME/pid") other.other host unrelated window"
+    echo "0x28 0 $(cat "$HOME/pid") clipstudiopaint.exe.clipstudiopaint.exe host Save As"
+    echo "0x26 0 $(cat "$HOME/pid") clipstudiopaint.exe.clipstudiopaint.exe host CSP"
 else
     echo "$*" >> "$HOME/fullscreen"
 fi
@@ -239,13 +327,21 @@ case "$*" in
         echo '_NET_CLIENT_LIST(WINDOW): window id # 0x25, 0x26'
         exec sleep 5 ;;
     *'-spy _NET_WM_STATE') echo '_NET_WM_STATE_FULLSCREEN'; exec sleep 5 ;;
-    *) echo 'clipstudiopaint.exe _NET_WM_STATE_FULLSCREEN' ;;
+    '-id 0x26 '*) echo '_NET_WM_WINDOW_TYPE_NORMAL' ;;
+    *) echo '_NET_WM_WINDOW_TYPE_DIALOG' ;;
 esac
 EOF
 chmod +x "$tmp/bin/wmctrl"
 status=0
 TEST_WATCHER=1 timeout 4 "$launcher/csp-launch.sh" || status=$?
 [[ $status == 19 && $(<"$HOME/fullscreen") == '-ir 0x26 -b remove,fullscreen' ]]
+if command -v python3 >/dev/null; then
+    rm "$HOME/pid" "$HOME/fullscreen"
+    echo MZ > "$csp"
+    status=0
+    TEST_WATCHER=mapped timeout 4 "$launcher/csp-launch.sh" || status=$?
+    [[ $status == 19 && $(<"$HOME/fullscreen") == '-ir 0x26 -b remove,fullscreen' ]]
+fi
 echo 'ok: EWMH events target only the newly launched Wine process'
 
 # The interactive installer reads /dev/tty, including when invoked via curl.
@@ -304,7 +400,9 @@ PY
     echo 'ok: bundled wineboot, no Mono/Gecko prompts, single diagnostic with exit code'
     personal="$XDG_DATA_HOME/applications/My CLIP STUDIO PAINT profile.desktop"
     echo custom > "$personal"
-    run_setup
+    (ulimit -Sn 1024; run_setup)
+    [[ ! -e "$HOME/.config/systemd/user.conf.d/cspenguin-limits.conf" ]]
+    if grep -q 'limits.d/cspenguin.conf' "$CALLS"; then exit 1; fi
     grep -Fq 'MicrosoftEdgeWebView2RuntimeInstallerX64.exe /silent /install' "$CALLS"
     grep -Fq 'all done!' "$tmp/boot"
     rm "$cache/MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
@@ -361,9 +459,14 @@ Description=CSPenguin: Hide Wine ghost windows
 Description=Keep me
 EOF
 cp "$rc" "$tmp/old"
+limits="$HOME/.config/systemd/user.conf.d/cspenguin-limits.conf"
+mkdir -p "${limits%/*}"
+echo 'personal limits' > "$limits"
 WINEPREFIX="$HOME" bash uninstall.sh <<< n >/dev/null
 cmp "$rc" "$tmp/old"
 WINEPREFIX="$HOME" bash uninstall.sh <<< y >/dev/null
+[[ $(<"$limits") == 'personal limits' ]]
+printf '[Manager]\nDefaultLimitNOFILE=524288\n' > "$limits"
 cmp "$rc".cspenguin-backup.* "$tmp/old"
 [[ -f "$csp" && ! -d "$launcher" && ! -L "$HOME/.magic" ]]
 diff -u - "$rc" <<'EOF'
@@ -377,6 +480,7 @@ Description=Keep me
 EOF
 ln -s "$tmp/my-magic" "$HOME/.magic"
 bash uninstall.sh <<< y >/dev/null
+[[ ! -e "$limits" ]]
 [[ $(<"$HOME/.magic") == personal ]]
 [[ ! -d "$WINEPREFIX" ]]
 grep -Fxq 'rules=alpha,omega' "$rc"

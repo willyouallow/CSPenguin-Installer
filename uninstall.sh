@@ -48,7 +48,7 @@ echo "  - Desktop entries"
 echo "  - Thumbnailer: $THUMBNAILER_BIN"
 echo "  - MIME type, thumbnailer entry"
 if owns_magic_link; then echo "  - CSPenguin ~/.magic link"; fi
-echo "  - Wineserver service, esync config"
+echo "  - Wineserver service and any legacy CSPenguin esync settings"
 echo "  - KDE window rules (if any)"
 echo ""
 if [[ -n "${BASH_SOURCE[0]:-}" ]]; then
@@ -102,10 +102,18 @@ if [[ -f "$MIME_FILE" ]]; then
     update-mime-database "$HOME/.local/share/mime" 2>/dev/null || true
 fi
 
-# esync config
-remove_file "$HOME/.config/systemd/user.conf.d/cspenguin-limits.conf" "esync systemd config"
-if [[ -f "/etc/security/limits.d/cspenguin.conf" ]]; then
-    if sudo rm -f "/etc/security/limits.d/cspenguin.conf" 2>/dev/null; then
+# Only remove unmodified limits written by older CSPenguin releases.
+_user_limits="$HOME/.config/systemd/user.conf.d/cspenguin-limits.conf"
+if [[ -f $_user_limits && ! -L $_user_limits && $(<"$_user_limits") == $'[Manager]\nDefaultLimitNOFILE=524288' ]]; then
+    remove_file "$_user_limits" "esync systemd config"
+fi
+_limits=/etc/security/limits.d/cspenguin.conf
+_user=$(id -un)
+_legacy="# CSPenguin-Installer : esync file descriptor limit
+$_user soft nofile 524288
+$_user hard nofile 524288"
+if [[ -f $_limits && ! -L $_limits && -r $_limits && $(<"$_limits") == "$_legacy" ]]; then
+    if sudo rm -f "$_limits" 2>/dev/null; then
         ok "esync limits.d config removed"
     else
         warn "could not remove /etc/security/limits.d/cspenguin.conf (needs root)"

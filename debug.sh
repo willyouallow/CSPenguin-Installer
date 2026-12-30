@@ -130,6 +130,18 @@ echo ""
 echo "[launcher]"
 check "csp-launch.sh" "$LAUNCHER_DIR/csp-launch.sh"
 check "clipstudio-launch.sh" "$LAUNCHER_DIR/clipstudio-launch.sh"
+if awk '
+    /^\[/ { explorer = $1 == "[Software\\\\Wine\\\\Explorer]" }
+    explorer && /^"Desktop"=".+"$/ { found = 1; exit }
+    END { exit !found }
+' "$WINEPREFIX/user.reg" 2>/dev/null; then
+    info "Wine virtual desktop configured"
+    if [[ -f $LAUNCHER_DIR/csp-dialogs.py ]] && python3 -I -c 'import Xlib' &>/dev/null; then
+        ok "Paint dialog helper and Python Xlib available"
+    else
+        info "optional dialog fix: update CSPenguin and install python3-xlib (Arch: python-xlib)"
+    fi
+fi
 check "dcomp.dll (launcher dir)" "$LAUNCHER_DIR/dcomp.dll"
 check "desktop entry: clipstudiopaint" "$HOME/.local/share/applications/clipstudiopaint.desktop"
 check "desktop entry: clipstudio" "$HOME/.local/share/applications/clipstudio.desktop"
@@ -142,19 +154,25 @@ echo "[wineserver service]"
 if systemctl --user is-enabled csp-wineserver.service &>/dev/null; then
     _state="$(systemctl --user is-active csp-wineserver.service 2>/dev/null)"
     ok "csp-wineserver.service enabled, state: $_state"
+    if [[ -x $LAUNCHER_DIR/csp-prewarm.sh ]]; then ok "brush database preloader installed"; fi
 else
     info "csp-wineserver.service not enabled (optional)"
 fi
 
 echo ""
-echo "[esync / fsync]"
-_nofile="$(ulimit -n 2>/dev/null || echo 0)"
-if [[ "$_nofile" -ge 524288 ]]; then
-    ok "file descriptor limit: $_nofile"
+echo "[Wine synchronization]"
+info "file descriptor limits (soft/hard): $(ulimit -Sn)/$(ulimit -Hn)"
+if [[ -c /dev/ntsync && -r /dev/ntsync ]]; then
+    ok "NTSync device available (/dev/ntsync)"
+    _pid=$(systemctl --user show csp-wineserver.service -p MainPID --value 2>/dev/null) || _pid=''
+    if [[ $_pid =~ ^[1-9][0-9]*$ && /proc/$_pid/exe -ef $WINE_DIR/bin/wineserver ]]; then
+        for _fd in /proc/"$_pid"/fd/*; do
+            if [[ $_fd -ef /dev/ntsync ]]; then ok "CSP wineserver has /dev/ntsync open"; break; fi
+        done
+    fi
 else
-    warn "file descriptor limit: $_nofile (should be 524288 for esync)"
+    info "NTSync device unavailable; Wine can use server synchronization"
 fi
-if [[ -f /etc/security/limits.d/cspenguin.conf ]]; then ok "limits.d entry found"; else info "no limits.d entry"; fi
 
 echo ""
 echo "[vulkan]"

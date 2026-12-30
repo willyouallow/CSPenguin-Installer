@@ -7,7 +7,6 @@ FILE_MAGIC=0
 DRY_RUN=0
 UPDATE_WINE=0
 UPDATE_ONLY=0
-_ESYNC_RESTART=0
 for arg in "$@"; do
     case "$arg" in
         --verbose|-v) VERBOSE=1 ;;
@@ -338,8 +337,7 @@ REGEOF
     run wine regedit /S 'C:\windows\Temp\cjk-font.reg'
     rm -f "$reg_unix"
 
-    # Wine caches EnumFontFamiliesEx results; warming the cache here avoids
-    # repeated expensive font scans when loading brush/material thumbnails.
+    # Refresh Fontconfig's index only when the prefix font files changed.
     if (( fonts_changed )) && command -v fc-cache &>/dev/null; then
         info "pre-generating font cache..."
         fc-cache -f "$fonts_dir" >> "$LOG_FILE" 2>&1 || true
@@ -817,21 +815,140 @@ _save_launcher() {
     mv -f "$tmp" "$dest"
 }
 
+# Wine virtual desktops manage their own child windows. The host compositor
+# cannot restack a modal dialog that Paint has covered with its main window.
+_write_dialog_helper() {
+    _save_launcher "$LAUNCHER_DIR/csp-dialogs.py" <<'PYEOF'
+#!/usr/bin/env python3
+import os
+import sys
+
+try:
+    from Xlib import X, display, error
+except ImportError:
+    sys.exit(0)  # Optional; the launcher also works without python-xlib.
+
+exe = os.fsencode(os.path.realpath(sys.argv[1]))
+try:
+    d = display.Display()
+except (error.DisplayError, OSError):
+    sys.exit(0)
+root = d.screen().root
+pid_atom, kind_atom, dialog = map(d.intern_atom, (
+    '_NET_WM_PID', '_NET_WM_WINDOW_TYPE', '_NET_WM_WINDOW_TYPE_DIALOG'))
+
+
+def prop(w, atom):
+    p = w.get_full_property(atom, X.AnyPropertyType)
+    return p.value[0] if p and len(p.value) else None
+
+
+def is_paint(pid):
+    # Wine 11 may start Paint through start.exe, so $! can be a different PID.
+    try:
+        with open(f'/proc/{pid}/maps', 'rb') as maps:
+            return any(line.endswith(b' ' + exe + b'\n') for line in maps)
+    except OSError:
+        return False
+
+
+def watch(desktop, pid):
+    root.change_attributes(event_mask=0)
+    main = None
+    popups = set()
+    pending = list(desktop.query_tree().children)
+    while True:
+        if pending:
+            w = pending.pop()
+        else:
+            event = d.next_event()
+            if event.type == X.DestroyNotify and event.window == main:
+                return
+            if event.type in (X.UnmapNotify, X.DestroyNotify):
+                popups.discard(event.window)
+            if event.type != X.MapNotify and not (
+                    event.type == X.ConfigureNotify and popups and
+                    (event.window == main or event.window in popups)):
+                continue
+            w = event.window
+        try:
+            if w != main:
+                if prop(w, pid_atom) != pid:
+                    continue
+                if w.get_attributes().map_state != X.IsViewable:
+                    continue
+                if prop(w, kind_atom) == dialog and w.get_wm_transient_for():
+                    popups.add(w)
+                elif w.get_wm_name() == 'CLIP STUDIO PAINT':
+                    main = w
+            if main and popups:
+                # XQueryTree returns bottom to top. Keep newer dialogs above
+                # older ones; never focus, click or raise the desktop itself.
+                stack = desktop.query_tree().children
+                if main in stack:
+                    for child in reversed(stack[:stack.index(main)]):
+                        if child in popups:
+                            child.configure(sibling=main, stack_mode=X.Above)
+                    d.flush()
+        except error.BadWindow:
+            popups.discard(w)
+
+
+def run():
+    root.change_attributes(event_mask=X.SubstructureNotifyMask)
+    desktops = set()
+    pending = list(root.query_tree().children)
+    while True:
+        if pending:
+            w = pending.pop()
+        else:
+            event = d.next_event()
+            if event.type != X.MapNotify:
+                continue
+            w = event.window
+        try:
+            cls = (w.get_wm_class() or ('', ''))[1].lower()
+            if cls == 'explorer.exe':
+                desktops.add(w)
+                w.change_attributes(event_mask=X.SubstructureNotifyMask)
+                pending.extend(w.query_tree().children)
+            elif cls == 'clipstudiopaint.exe':
+                parent = w.query_tree().parent
+                pid = prop(w, pid_atom)
+                if not pid or not is_paint(pid):
+                    continue
+                # A running wineserver can flush user.reg a few seconds after
+                # winecfg switches back to native windows.
+                if parent == root and w.get_wm_name() == 'CLIP STUDIO PAINT':
+                    return
+                if parent in desktops:
+                    for other in desktops - {parent}:
+                        other.change_attributes(event_mask=0)
+                    return watch(parent, pid)
+            elif not cls and w.query_tree().parent == root:
+                pending.extend(w.query_tree().children)  # reparenting WM
+        except (error.BadWindow, OSError):
+            continue
+
+
+try:
+    run()
+except error.ConnectionClosedError:
+    pass
+PYEOF
+}
+
 _write_launchers() {
+    _write_dialog_helper
     {
     cat << LAUNCHEOF
 #!/usr/bin/env bash
-export LD_LIBRARY_PATH="$FREETYPE_DIR/lib64:$FREETYPE_DIR/lib32:\${LD_LIBRARY_PATH:-}"
+export LD_LIBRARY_PATH="$FREETYPE_DIR/lib64:$FREETYPE_DIR/lib32\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
 export PATH="$WINE_DIR/bin:\$PATH"
 export WINESERVER="$WINESERVER_BIN"
 export WINEPREFIX="$WINEPREFIX"
 export WINEDEBUG=-all
-export WINEESYNC=1
-export WINEFSYNC=1
-export STAGING_SHARED_MEMORY=1
-export STAGING_WRITECOPY=1
-export WINE_NO_WRITE_CONSOLE=1
-export WINEDLLPATH="$LAUNCHER_DIR:\${WINEDLLPATH:-}"
+export WINEDLLPATH="$LAUNCHER_DIR\${WINEDLLPATH:+:\$WINEDLLPATH}"
 export DXVK_ASYNC=1
 export DXVK_STATE_CACHE=1
 export DXVK_CONFIG_FILE="$WINEPREFIX/dxvk.conf"
@@ -842,26 +959,61 @@ export __GL_SHADER_DISK_CACHE_PATH="$WINEPREFIX"
 export RADV_PERFTEST=gpl
 export WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox --disable-gpu-compositing --disable-gpu-vsync --in-process-gpu --disable-background-networking --no-first-run --disable-sync --disable-renderer-accessibility --disable-extensions --disable-component-extensions-with-background-pages --disk-cache-size=33554432 --disable-features=msEdgeSidebar"
 CSP_EXE="$CSP_INSTALL_PATH"
+DIALOG_HELPER="$LAUNCHER_DIR/csp-dialogs.py"
 LAUNCHEOF
     cat << 'LAUNCHBODY'
 
 # Database preloading belongs to the optional login service. Opening a
 # drawing should not walk the whole materials library or fork per file.
+wine_bin="${WINESERVER%/*}/wine"
+if [[ ${1:-} == --winecfg ]]; then exec "$wine_bin" winecfg.exe; fi
 args=()
-if [[ -n "${1:-}" ]]; then
-    WIN_PATH=$(winepath --windows "$1") || exit 1
-    [[ -n "$WIN_PATH" ]] || exit 1
-    args+=("$WIN_PATH")
+if (( $# )); then
+    # Handle the entire file-manager selection in one Paint process. Wine's
+    # default Z: maps directly to /; use winepath for custom mappings.
+    drives=("$WINEPREFIX"/dosdevices/[a-y]:)
+    default_drives=0
+    if [[ ${#drives[@]} == 1 && ${drives[0]} == */c: && ${drives[0]} -ef "$WINEPREFIX/drive_c" &&
+          "$WINEPREFIX/dosdevices/z:" -ef / ]]; then
+        default_drives=1
+    fi
+    for file in "$@"; do
+        [[ -n $file ]] || continue
+        if [[ $default_drives == 1 && $file == /* && $file != *\\* && $file != *:* && $file != "$WINEPREFIX"/* ]]; then
+            WIN_PATH="Z:${file//\//\\}"
+        else
+            WIN_PATH=$("${WINESERVER%/*}/winepath" --windows "$file") || exit 1
+        fi
+        [[ -n "$WIN_PATH" ]] || exit 1
+        args+=("$WIN_PATH")
+    done
+fi
+
+if [[ -z ${DISPLAY:-} || ${CSP_WINDOW_FIXES:-1} == 0 ]]; then
+    exec "$wine_bin" "$CSP_EXE" "${args[@]}"
+fi
+# Shell Folders also has a value named Desktop. Only Wine's Explorer key
+# enables the virtual desktop, where the compositor cannot see Paint.
+if [[ -r $DIALOG_HELPER ]] && command -v python3 >/dev/null && awk '
+    /^\[/ { explorer = $1 == "[Software\\\\Wine\\\\Explorer]" }
+    explorer && /^"Desktop"=".+"$/ { found = 1; exit }
+    END { exit !found }
+' "$WINEPREFIX/user.reg" 2>/dev/null; then
+    python3 -I "$DIALOG_HELPER" "$CSP_EXE" &
+    watcher=$!
+    trap 'kill "$watcher" 2>/dev/null || true' EXIT
+    "$wine_bin" "$CSP_EXE" "${args[@]}"
+    exit $?
 fi
 
 # Some XWayland bridges (including xwayland-satellite) do not expose
 # _NET_CLIENT_LIST. Never start a polling loop on those displays.
-if [[ -z "${DISPLAY:-}" ]] || ! command -v wmctrl >/dev/null ||
+if ! command -v wmctrl >/dev/null ||
    [[ $(xprop -root _NET_SUPPORTED 2>/dev/null) != *"_NET_CLIENT_LIST"* ]]; then
-    exec wine "$CSP_EXE" "${args[@]}"
+    exec "$wine_bin" "$CSP_EXE" "${args[@]}"
 fi
 
-wine "$CSP_EXE" "${args[@]}" &
+"$wine_bin" "$CSP_EXE" "${args[@]}" &
 WINE_PID=$!
 (
     # React to window-list changes, then watch only the affected CSP window.
@@ -870,10 +1022,11 @@ WINE_PID=$!
     trap 'kill "$spy" 2>/dev/null || true' EXIT
     trap 'exit 0' TERM
     while IFS= read -r _ <&3; do
-        while read -r wid _ pid _; do
-            [[ "$pid" == "$WINE_PID" ]] || continue
-            props=$(xprop -id "$wid" WM_CLASS _NET_WM_STATE 2>/dev/null)
-            [[ ${props,,} == *clipstudiopaint.exe* && $props == *_NET_WM_STATE_FULLSCREEN* ]] || continue
+        while read -r wid _ pid class _; do
+            [[ ${class,,} == *.clipstudiopaint.exe && $pid =~ ^[0-9]+$ ]] || continue
+            [[ $pid == "$WINE_PID" ]] || grep -Fq " $CSP_EXE" "/proc/$pid/maps" 2>/dev/null || continue
+            props=$(xprop -id "$wid" _NET_WM_WINDOW_TYPE WM_TRANSIENT_FOR 2>/dev/null)
+            [[ $props == *_NET_WM_WINDOW_TYPE_NORMAL* && $props != *'window id #'* ]] || continue
             kill "$spy" 2>/dev/null || true
             exec 3< <(exec xprop -id "$wid" -spy _NET_WM_STATE 2>/dev/null)
             spy=$!
@@ -881,7 +1034,7 @@ WINE_PID=$!
                 [[ $state != *_NET_WM_STATE_FULLSCREEN* ]] || wmctrl -ir "$wid" -b remove,fullscreen 2>/dev/null
             done
             exit 0
-        done < <(wmctrl -lp 2>/dev/null)
+        done < <(wmctrl -lpx 2>/dev/null)
     done
 ) &
 watcher=$!
@@ -892,17 +1045,12 @@ LAUNCHBODY
 
     _save_launcher "$LAUNCHER_STUDIO" << LAUNCHEOF
 #!/usr/bin/env bash
-export LD_LIBRARY_PATH="$FREETYPE_DIR/lib64:$FREETYPE_DIR/lib32:\${LD_LIBRARY_PATH:-}"
+export LD_LIBRARY_PATH="$FREETYPE_DIR/lib64:$FREETYPE_DIR/lib32\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
 export PATH="$WINE_DIR/bin:\$PATH"
 export WINESERVER="$WINESERVER_BIN"
 export WINEPREFIX="$WINEPREFIX"
 export WINEDEBUG=-all
-export WINEESYNC=1
-export WINEFSYNC=1
-export STAGING_SHARED_MEMORY=1
-export STAGING_WRITECOPY=1
-export WINE_NO_WRITE_CONSOLE=1
-export WINEDLLPATH="$LAUNCHER_DIR:\${WINEDLLPATH:-}"
+export WINEDLLPATH="$LAUNCHER_DIR\${WINEDLLPATH:+:\$WINEDLLPATH}"
 export DXVK_ASYNC=1
 export DXVK_STATE_CACHE=1
 export DXVK_CONFIG_FILE="$WINEPREFIX/dxvk.conf"
@@ -912,7 +1060,7 @@ export __GL_SHADER_DISK_CACHE=1
 export __GL_SHADER_DISK_CACHE_PATH="$WINEPREFIX"
 export RADV_PERFTEST=gpl
 export WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox --disable-gpu-compositing --disable-gpu-vsync --in-process-gpu --disable-renderer-accessibility --disable-extensions --disable-component-extensions-with-background-pages --disk-cache-size=33554432 --disable-features=msEdgeSidebar"
-exec wine "$STUDIO_EXE"
+exec "$WINE_BIN" "$STUDIO_EXE"
 LAUNCHEOF
 }
 
@@ -925,10 +1073,7 @@ user_dir="$WINEPREFIX/drive_c/users/$1"
 roaming="$user_dir/AppData/Roaming"
 shopt -s nullglob
 files=()
-for file in "$roaming"/CELSYS/CLIPStudioPaint/*/CacheData/SubToolPreview.sqlite \
-            "$roaming"/CELSYS/CLIPStudioPaint/*/Placement/placement.sqlite; do
-    [[ -f $file && -r $file && ! -L $file ]] && files+=("$file")
-done
+# Give the active profile priority over old versioned caches.
 for root in "$roaming/CELSYSUserData/CELSYS" "$user_dir/Documents/CELSYS" "$roaming/CELSYS" "$user_dir/AppData/Local/CELSYS"; do
     [[ -d $root ]] || continue
     for file in "$root"/CLIPStudioPaintVer*/Tool/EditImageTool{.todb,DownloadTool.dtdb} \
@@ -936,6 +1081,11 @@ for root in "$roaming/CELSYSUserData/CELSYS" "$user_dir/Documents/CELSYS" "$roam
                 "$root"/CLIPStudioCommon/MaterialDB/{CatalogMaterial.cmdb,MaterialFolderTag.mfta}; do
         [[ -f $file && -r $file && ! -L $file ]] && files+=("$file")
     done
+    (( ${#files[@]} )) && break
+done
+for file in "$roaming"/CELSYS/CLIPStudioPaint/*/CacheData/{SubToolPreview,PostScriptMap}.sqlite \
+            "$roaming"/CELSYS/CLIPStudioPaint/*/Placement/placement.sqlite; do
+    [[ -f $file && -r $file && ! -L $file ]] && files+=("$file")
 done
 # One reader, at most 8 MiB per file and 64 MiB in total. No SQLite writes.
 if (( ${#files[@]} )); then head -q -c 8M -- "${files[@]:0:8}" >/dev/null; fi
@@ -1462,41 +1612,6 @@ fi
 wait_for "initialising prefix" env WINEDEBUG=-all WINEDLLOVERRIDES="mscoree,mshtml=" \
     "$WINE_BIN" wineboot.exe --init
 
-if [[ $DRY_RUN -eq 1 ]]; then
-    ok "esync file limits (dry run)"
-else
-    _nofile=$(ulimit -n 2>/dev/null || echo 0)
-    if [[ "$_nofile" -ge 524288 ]]; then
-        ok "esync file limits ($_nofile)"
-    else
-        _esync_set=0
-        if systemctl --user status >/dev/null 2>&1; then
-            mkdir -p "$HOME/.config/systemd/user.conf.d"
-            cat > "$HOME/.config/systemd/user.conf.d/cspenguin-limits.conf" << 'EOF'
-[Manager]
-DefaultLimitNOFILE=524288
-EOF
-            ok "esync (systemd user config)"
-            _esync_set=1
-        fi
-        _current_user="$(whoami)"
-        if sudo tee /etc/security/limits.d/cspenguin.conf > /dev/null << EOF
-# CSPenguin-Installer : esync file descriptor limit
-$_current_user soft nofile 524288
-$_current_user hard nofile 524288
-EOF
-        then
-            [[ $_esync_set -eq 0 ]] && ok "esync (limits.d)"
-            _esync_set=1
-        fi
-        if [[ $_esync_set -eq 0 ]]; then
-            warn "could not set file limit"
-        else
-            _ESYNC_RESTART=1
-        fi
-    fi
-fi
-
 # [4/7] runtime + patches
 
 step "runtime + patches"
@@ -1676,13 +1791,18 @@ mkdir -p "$HOME/.local/share/applications"
 cat > "$DESKTOP_FILE" << EOF
 [Desktop Entry]
 Name=Clip Studio Paint
-Exec=$(_desktop_exec "$LAUNCH_SCRIPT") %f
+Exec=$(_desktop_exec "$LAUNCH_SCRIPT") %F
 Terminal=false
 Type=Application
 Categories=Graphics;
 MimeType=application/x-clip;
 StartupWMClass=clipstudiopaint.exe
 Icon=$ICON_PAINT
+Actions=WineConfig;
+
+[Desktop Action WineConfig]
+Name=Configure Wine for Paint
+Exec=$(_desktop_exec "$LAUNCH_SCRIPT") --winecfg
 EOF
 
 cat > "$DESKTOP_STUDIO" << EOF
@@ -1898,14 +2018,10 @@ echo -e "  find ${BOLD}Clip Studio Paint${RESET} in your"
 echo -e "  app menu, or launch via terminal:"
 echo -e "  ${DIM}$LAUNCH_SCRIPT${RESET}"
 echo ""
-if [[ $_ESYNC_RESTART -eq 1 ]]; then
-echo -e "  ${AMBER}note${RESET}"
-echo -e "    log out and back in for esync to take effect"
-echo ""
-fi
 echo -e "  ${AMBER}tips${RESET}"
 echo -e "    ${DIM}pen pressure${RESET}  Preferences > Tablet > mouse mode"
-echo -e "    ${DIM}hidpi${RESET}         winecfg > Graphics > DPI"
+echo -e "    ${DIM}hidpi${RESET}         Configure Wine for Paint > Graphics > DPI"
+echo -e "    ${DIM}brush lag${RESET}     switch the Tool Group dock to Brush Size while drawing"
 echo -e "    ${DIM}thumbnails${RESET}    enable in file manager preview settings"
 echo -e "                   (Dolphin: Configure Dolphin > Interface > Previews"
 echo -e "                    > tick \"Clip Studio Paint File\", then restart Dolphin)"
