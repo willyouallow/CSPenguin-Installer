@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-_kwinrc="$HOME/.config/kwinrulesrc"
+_kwinrc="${XDG_CONFIG_HOME:-$HOME/.config}/kwinrulesrc"
 _kwc="" _krc=""
 
 if command -v kwriteconfig6 >/dev/null 2>&1; then
@@ -33,9 +33,10 @@ _write_kwin_subwindow_rule() {
 
 _register_kwin_rule() {
     local uuid="$1"
-    local rules=$($_krc --file kwinrulesrc --group General --key rules 2>/dev/null || true)
-    local count=$($_krc --file kwinrulesrc --group General --key count 2>/dev/null || echo 0)
-    if [[ "$rules" != *"$uuid"* ]]; then
+    local rules count
+    rules=$($_krc --file kwinrulesrc --group General --key rules 2>/dev/null || true)
+    count=$($_krc --file kwinrulesrc --group General --key count 2>/dev/null || echo 0)
+    if [[ ",$rules," != *",$uuid,"* ]]; then
         local new_count=$((count + 1))
         local new_rules="${rules:+$rules,}$uuid"
         $_kwc --file kwinrulesrc --group General --key count "$new_count"
@@ -52,7 +53,7 @@ _csp_uuid=""
 _is_old_rule=0
 
 if grep -q "CSPenguin:" "$_kwinrc" 2>/dev/null; then
-    _csp_uuid=$(awk -F'[][]' '/^\[/{grp=$2} /CSPenguin:/{print grp; exit}' "$_kwinrc" 2>/dev/null || true)
+    _csp_uuid=$(awk -F'[][]' '/^\[/{grp=$2} grp ~ /^cspenguin-/ && /^Description=CSPenguin: CSP (below for popups|subwindows on top)$/{print grp; exit}' "$_kwinrc" 2>/dev/null || true)
     if [[ -n "$_csp_uuid" ]]; then
         _below_val=$($_krc --file kwinrulesrc --group "$_csp_uuid" --key below 2>/dev/null || true)
         [[ "$_below_val" == "true" ]] && _is_old_rule=1
@@ -60,6 +61,7 @@ if grep -q "CSPenguin:" "$_kwinrc" 2>/dev/null; then
 fi
 
 if [[ -n "$_csp_uuid" ]]; then
+    _register_kwin_rule "$_csp_uuid"
     if [[ $_is_old_rule -eq 1 ]]; then
         echo "migrating old CSPenguin window rule..."
         _write_kwin_subwindow_rule "$_csp_uuid"

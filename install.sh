@@ -8,14 +8,25 @@ UPDATE_WINE=0
 UPDATE_ONLY=0
 _ESYNC_RESTART=0
 for arg in "$@"; do
-    [[ "$arg" == "--verbose"         || "$arg" == "-v" ]] && VERBOSE=1
-    [[ "$arg" == "--skip-winetricks" || "$arg" == "-s" ]] && SKIP_WINETRICKS=1
-    [[ "$arg" == "--dry-run"         || "$arg" == "-n" ]] && DRY_RUN=1
-    [[ "$arg" == "--update-wine"     || "$arg" == "-w" ]] && UPDATE_WINE=1
-    [[ "$arg" == "--update"          || "$arg" == "-u" ]] && UPDATE_ONLY=1
+    case "$arg" in
+        --verbose|-v) VERBOSE=1 ;;
+        --skip-winetricks|-s) SKIP_WINETRICKS=1 ;;
+        --dry-run|-n) DRY_RUN=1 ;;
+        --update-wine|-w) UPDATE_WINE=1 ;;
+        --update|-u) UPDATE_ONLY=1 ;;
+        --help|-h)
+            echo 'Usage: install.sh [--update | --update-wine] [--dry-run] [--verbose] [--skip-winetricks]'
+            exit 0 ;;
+        *) echo "Unknown option: $arg (see --help)" >&2; exit 2 ;;
+    esac
 done
+if (( UPDATE_WINE && UPDATE_ONLY )); then
+    echo 'Choose either --update or --update-wine.' >&2
+    exit 2
+fi
 
 DOWNLOAD_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/csp-install"
+REPO="willyouallow/CSPenguin-Installer"
 
 # colors
 _setup_colors() {
@@ -60,7 +71,7 @@ die() {
     echo ""
     echo -e "  ${RED}✗ ERROR:${RESET} $1"
     [[ -n "${LOG_FILE:-}" ]] && echo -e "  ${DIM}log: $LOG_FILE${RESET}"
-    echo -e "  ${DIM}https://github.com/parka6060/CSPenguin-Installer/issues${RESET}"
+    echo -e "  ${DIM}https://github.com/$REPO/issues${RESET}"
     _log "ERROR: $1"
     exit 1
 }
@@ -72,15 +83,17 @@ _on_error() {
     echo ""
     echo -e "  ${RED}✗ ERROR:${RESET} unexpected failure at line ${_line}: ${_cmd} (exit ${_exit})"
     [[ -n "${LOG_FILE:-}" ]] && echo -e "  ${DIM}log: $LOG_FILE${RESET}"
-    echo -e "  ${DIM}https://github.com/parka6060/CSPenguin-Installer/issues${RESET}"
+    echo -e "  ${DIM}https://github.com/$REPO/issues${RESET}"
 }
 
 # cleanup
-_install_ok=0
+_started_prefix=0
 cleanup() {
     [[ $DRY_RUN -eq 1 ]] && return
-    rm -f "$DOWNLOAD_DIR"/*.part 2>/dev/null
-    [[ $_install_ok -eq 0 ]] && [[ $UPDATE_ONLY -eq 0 ]] && wineserver -k 2>/dev/null || true
+    # Cancelling the menu or a failed download must not stop the user's Wine session.
+    if (( _started_prefix )); then
+        WINEPREFIX="$WINEPREFIX" "$WINESERVER_BIN" -k 2>/dev/null || true
+    fi
 }
 trap cleanup EXIT
 
@@ -133,7 +146,7 @@ run() {
     return "$_rc"
 }
 
-GH_RAW="https://raw.githubusercontent.com/parka6060/CSPenguin-Installer/main"
+GH_RAW="https://raw.githubusercontent.com/$REPO/main"
 
 fetch_asset() {
     local rel="$1" dest="$2"
@@ -150,7 +163,7 @@ fetch_asset() {
 
 ensure_asset() {
     local rel="$1" dest="$2"
-    if [[ ! -f "$dest" ]]; then
+    if [[ ! -s "$dest" ]]; then
         fetch_asset "$rel" "$dest"
     fi
 }
@@ -174,7 +187,12 @@ install_cjk_font_fix() {
 
     local fonts_dir="$WINEPREFIX/drive_c/windows/Fonts"
     mkdir -p "$fonts_dir"
-    cp "$font_src" "$fonts_dir/$font_file"
+    local fonts_changed=0
+    if ! cmp -s "$font_src" "$fonts_dir/$font_file"; then
+        cp "$font_src" "$fonts_dir/$font_file"
+        fonts_changed=1
+    fi
+    [[ ! -f "$fonts_dir/sourcehansans.ttc" ]] || fonts_changed=1
     rm -f "$fonts_dir/sourcehansans.ttc"
 
     local temp_dir="$WINEPREFIX/drive_c/windows/Temp"
@@ -297,12 +315,12 @@ REGEOF
 
     # Wine caches EnumFontFamiliesEx results; warming the cache here avoids
     # repeated expensive font scans when loading brush/material thumbnails.
-    if command -v fc-cache &>/dev/null; then
+    if (( fonts_changed )) && command -v fc-cache &>/dev/null; then
         info "pre-generating font cache..."
         fc-cache -f "$fonts_dir" >> "$LOG_FILE" 2>&1 || true
     fi
 
-    ok "CJK font: $font_name (was Source Han Sans, ~60s faster CSP startup)"
+    ok "CJK font: $font_name"
 }
 
 # ============================================================
@@ -328,6 +346,18 @@ _install_gecko() {
         || warn "Wine Gecko ${GECKO_VERSION} did not fully install"
 }
 
+# Edge Update may keep running after copying the browser. Check both the
+# registered runtime version and its executable before reporting success.
+_webview2_ready() {
+    local app="$WINEPREFIX/drive_c/Program Files (x86)/Microsoft/EdgeWebView/Application"
+    local key='HKLM\Software\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+    local version
+    [[ -d "$app" ]] || return 1
+    version=$(WINEDEBUG=-all "$WINE_BIN" reg query "$key" /v pv 2>/dev/null \
+        | awk '$1=="pv" {sub(/\r$/, "", $3); print $3}') || return 1
+    [[ $version =~ ^[0-9]+(\.[0-9]+){3}$ && -s "$app/$version/msedgewebview2.exe" ]]
+}
+
 wait_for() {
     local msg="$1"; shift
     if [[ $DRY_RUN -eq 1 ]]; then
@@ -340,16 +370,17 @@ wait_for() {
         ok "$msg"
         return
     fi
-    local -a frames=('|' '/' '-' '\')
+    local -a frames=('|' '/' '-' "\\")
     local i=0
-    run "$@" &
+    # Handle failure here instead of firing ERR in both the worker and parent.
+    (run "$@" || exit "$?") &
     local pid=$!
     while kill -0 "$pid" 2>/dev/null; do
         printf "\r  ${TEAL}│${RESET} ${TEAL}%s${RESET} %s  " "${frames[$((i % 4))]}" "$msg"
         sleep 0.2
         i=$((i + 1))
     done
-    wait "$pid" || die "$msg failed"
+    wait "$pid" || die "$msg failed (exit $?). See the log for details."
     printf "\r"
     ok "$msg"
 }
@@ -490,7 +521,7 @@ _wine_version_cmp() {
 # ============================================================
 _latest_kron4ek_wine() {
     local _tags
-    _tags=$(curl -s "https://api.github.com/repos/Kron4ek/Wine-Builds/releases" 2>/dev/null \
+    _tags=$(curl -fsS --max-time 8 "https://api.github.com/repos/Kron4ek/Wine-Builds/releases" 2>/dev/null \
             | grep -oP '"tag_name":\s*"\K[^"]+' | grep -v '^proton' | head -20)
     if [[ -n "$_tags" ]]; then
         echo "$_tags" | head -1
@@ -517,18 +548,27 @@ _try_fetch_patch() {
 # extract Wine tarball to LAUNCHER_DIR
 # ============================================================
 _extract_wine() {
-    local _wine_tar="$1"
+    local _wine_tar="$1" stage candidate
     info "extracting Wine ${WINE_VERSION}..."
-    rm -rf "$WINE_DIR"
     mkdir -p "$LAUNCHER_DIR"
-    tar -xf "$_wine_tar" -C "$LAUNCHER_DIR"
-    for _d in "$LAUNCHER_DIR/wine-${WINE_VERSION}-staging-amd64" \
-               "$LAUNCHER_DIR/wine-${WINE_VERSION}-amd64" \
-               "$LAUNCHER_DIR/wine-${WINE_VERSION}-plain-amd64"; do
-        [[ -d "$_d" ]] && mv "$_d" "$WINE_DIR" && break
+    stage=$(mktemp -d "$LAUNCHER_DIR/.wine-extract.XXXXXX")
+    if ! tar -xf "$_wine_tar" -C "$stage"; then
+        rm -rf -- "$stage"
+        die "Cannot extract $_wine_tar. Remove the damaged archive and retry."
+    fi
+    for candidate in "$stage/wine-${WINE_VERSION}"{,-amd64,-plain-amd64,-staging-amd64}; do
+        [[ -x "$candidate/bin/wine" && -x "$candidate/bin/wineserver" ]] || continue
+        if [[ -e "$WINE_DIR" ]]; then mv -- "$WINE_DIR" "$stage/previous"; fi
+        if ! mv -- "$candidate" "$WINE_DIR"; then
+            [[ ! -d "$stage/previous" ]] || mv -- "$stage/previous" "$WINE_DIR"
+            die "Could not replace $WINE_DIR; extracted files remain in $stage"
+        fi
+        rm -rf -- "$stage"
+        ok "Wine ${WINE_VERSION} extracted"
+        return
     done
-    [[ -x "$WINE_BIN" ]] || die "Wine ${WINE_VERSION} extraction failed"
-    ok "Wine ${WINE_VERSION} extracted"
+    rm -rf -- "$stage"
+    die "Wine ${WINE_VERSION} archive is missing wine or wineserver"
 }
 
 # ============================================================
@@ -615,7 +655,7 @@ _freetype_fix_symlink() {
 # ensure the bundled FreeType can resolve its dependencies, installing the
 # missing 32-bit libraries when possible; dies with a fix hint if not
 _freetype_resolve() {
-    local _missing _pkgs=() _lib _pair _pm _hint
+    local _missing _pkgs=() _libs=() _lib _pair _pm _hint
     _missing=$(_freetype_missing)
     [[ -n "$_missing" ]] || return 0
     if [[ $DRY_RUN -eq 1 ]]; then
@@ -645,7 +685,8 @@ install the missing 32-bit libraries for your distribution, then re-run the inst
         _missing=$(_freetype_missing)
     fi
     if [[ -n "$_missing" ]]; then
-        _hint=$(_freetype_fix_hint "$_pm" $_missing)
+        mapfile -t _libs <<< "$_missing"
+        _hint=$(_freetype_fix_hint "$_pm" "${_libs[@]}" || true)
         if [[ -n "$_hint" ]]; then
             die "bundled FreeType is still missing dependencies: $(tr '\n' ' ' <<< "$_missing")
 
@@ -659,6 +700,11 @@ install the missing 32-bit libraries for your distribution, then re-run the inst
 }
 
 _bundle_freetype() {
+    if [[ -s "$FREETYPE_DIR/lib64/libfreetype.so.6" && -s "$FREETYPE_DIR/lib32/libfreetype.so.6" ]]; then
+        _freetype_resolve
+        ok "FreeType ${FREETYPE_VERSION} (already bundled)"
+        return
+    fi
     local _freetype_tar="$DOWNLOAD_DIR/freetype2-${FREETYPE_VERSION}-1-x86_64.pkg.tar.zst"
     local _freetype32_tar="$DOWNLOAD_DIR/lib32-freetype2-${FREETYPE_VERSION}-1-x86_64.pkg.tar.zst"
     local _extract_dir
@@ -691,8 +737,26 @@ _bundle_freetype() {
 # ============================================================
 # write both launcher scripts (PAINT + STUDIO)
 # ============================================================
+_save_launcher() {
+    local dest="$1" tmp backup
+    tmp=$(mktemp "$dest.XXXXXX")
+    cat > "$tmp"
+    if [[ -f "$dest" ]]; then
+        if [[ -x "$dest" ]] && cmp -s "$tmp" "$dest"; then
+            rm -- "$tmp"
+            return
+        fi
+        backup=$(mktemp "$dest.bak.XXXXXX")
+        cp -p "$dest" "$backup"
+        info "previous launcher saved to $backup"
+    fi
+    chmod 755 "$tmp"
+    mv -f "$tmp" "$dest"
+}
+
 _write_launchers() {
-    cat > "$LAUNCH_SCRIPT" << LAUNCHEOF
+    {
+    cat << LAUNCHEOF
 #!/usr/bin/env bash
 export LD_LIBRARY_PATH="$FREETYPE_DIR/lib64:$FREETYPE_DIR/lib32:\${LD_LIBRARY_PATH:-}"
 export PATH="$WINE_DIR/bin:\$PATH"
@@ -715,52 +779,55 @@ export __GL_SHADER_DISK_CACHE_PATH="$WINEPREFIX"
 export RADV_PERFTEST=gpl
 export WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox --disable-gpu-compositing --disable-gpu-vsync --in-process-gpu --disable-background-networking --no-first-run --disable-sync --disable-renderer-accessibility --disable-extensions --disable-component-extensions-with-background-pages --disk-cache-size=33554432 --disable-features=msEdgeSidebar"
 CSP_EXE="$CSP_INSTALL_PATH"
-
-# Pre-load material database into page cache to help speed up loading of materials.
-# CSP stores materials as SQLite files under Documents/CELSYS/ (older versions), and AppData.
-_CSP_USER="$WINEPREFIX/drive_c/users/\$(whoami)"
-for _MATS_DIR in "\$_CSP_USER/Documents/CELSYS" "\$_CSP_USER/AppData/Roaming/CELSYS" "\$_CSP_USER/AppData/Local/CELSYS"; do
-    [[ -d "\$_MATS_DIR" ]] || continue
-    find "\$_MATS_DIR" -name "*.sqlite" -o -name "*.db" 2>/dev/null | while read -r _f; do
-        cat "\$_f" > /dev/null 2>&1 &
-    done
-done
-wait
-
-if [[ -n "\$1" ]] && command -v winepath &>/dev/null; then
-    WIN_PATH="\$(WINEPREFIX="$WINEPREFIX" winepath --windows "\$1")"
-    wine "\$CSP_EXE" "\$WIN_PATH" &
-else
-    wine "\$CSP_EXE" &
-fi
-WINE_PID=\$!
-
-if command -v wmctrl &>/dev/null && command -v xprop &>/dev/null; then
-    (
-        while kill -0 "\$WINE_PID" 2>/dev/null; do
-            while IFS= read -r _wid; do
-                _st=\$(xprop -id "\$_wid" _NET_WM_STATE 2>/dev/null)
-                if [[ "\$_st" == *FULLSCREEN* ]]; then
-                    wmctrl -ir "\$_wid" -b remove,fullscreen 2>/dev/null || true
-                    xprop -id "\$_wid" -spy _NET_WM_STATE 2>/dev/null | while IFS= read -r _line; do
-                        [[ "\$_line" == *FULLSCREEN* ]] && wmctrl -ir "\$_wid" -b remove,fullscreen 2>/dev/null || true
-                    done
-                    exit 0
-                fi
-            done < <(xprop -root _NET_CLIENT_LIST 2>/dev/null | tr ',' '\n' | while IFS= read -r _r; do
-                _w=\$(echo "\$_r" | tr -d ' #')
-                [[ \$(xprop -id "0x\$_w" WM_CLASS 2>/dev/null) == *clipstudiopaint* ]] && echo "0x\$_w"
-            done)
-            sleep 0.5
-        done
-    ) &
-fi
-
-wait "\$WINE_PID"
 LAUNCHEOF
-    chmod +x "$LAUNCH_SCRIPT"
+    cat << 'LAUNCHBODY'
 
-    cat > "$LAUNCHER_STUDIO" << LAUNCHEOF
+# Database preloading belongs to the optional login service. Opening a
+# drawing should not walk the whole materials library or fork per file.
+args=()
+if [[ -n "${1:-}" ]]; then
+    WIN_PATH=$(winepath --windows "$1") || exit 1
+    [[ -n "$WIN_PATH" ]] || exit 1
+    args+=("$WIN_PATH")
+fi
+
+# Some XWayland bridges (including xwayland-satellite) do not expose
+# _NET_CLIENT_LIST. Never start a polling loop on those displays.
+if [[ -z "${DISPLAY:-}" ]] || ! command -v wmctrl >/dev/null ||
+   [[ $(xprop -root _NET_SUPPORTED 2>/dev/null) != *"_NET_CLIENT_LIST"* ]]; then
+    exec wine "$CSP_EXE" "${args[@]}"
+fi
+
+wine "$CSP_EXE" "${args[@]}" &
+WINE_PID=$!
+(
+    # React to window-list changes, then watch only the affected CSP window.
+    exec 3< <(exec xprop -root -spy _NET_CLIENT_LIST 2>/dev/null)
+    spy=$!
+    trap 'kill "$spy" 2>/dev/null || true' EXIT
+    trap 'exit 0' TERM
+    while IFS= read -r _ <&3; do
+        while read -r wid _ pid _; do
+            [[ "$pid" == "$WINE_PID" ]] || continue
+            props=$(xprop -id "$wid" WM_CLASS _NET_WM_STATE 2>/dev/null)
+            [[ ${props,,} == *clipstudiopaint.exe* && $props == *_NET_WM_STATE_FULLSCREEN* ]] || continue
+            kill "$spy" 2>/dev/null || true
+            exec 3< <(exec xprop -id "$wid" -spy _NET_WM_STATE 2>/dev/null)
+            spy=$!
+            while IFS= read -r state <&3; do
+                [[ $state != *_NET_WM_STATE_FULLSCREEN* ]] || wmctrl -ir "$wid" -b remove,fullscreen 2>/dev/null
+            done
+            exit 0
+        done < <(wmctrl -lp 2>/dev/null)
+    done
+) &
+watcher=$!
+trap 'kill "$watcher" 2>/dev/null || true' EXIT
+wait "$WINE_PID"
+LAUNCHBODY
+    } | _save_launcher "$LAUNCH_SCRIPT"
+
+    _save_launcher "$LAUNCHER_STUDIO" << LAUNCHEOF
 #!/usr/bin/env bash
 export LD_LIBRARY_PATH="$FREETYPE_DIR/lib64:$FREETYPE_DIR/lib32:\${LD_LIBRARY_PATH:-}"
 export PATH="$WINE_DIR/bin:\$PATH"
@@ -784,33 +851,47 @@ export RADV_PERFTEST=gpl
 export WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox --disable-gpu-compositing --disable-gpu-vsync --in-process-gpu --disable-renderer-accessibility --disable-extensions --disable-component-extensions-with-background-pages --disk-cache-size=33554432 --disable-features=msEdgeSidebar"
 exec wine "$STUDIO_EXE"
 LAUNCHEOF
-    chmod +x "$LAUNCHER_STUDIO"
 }
 
 _write_prewarm_service() {
     mkdir -p "$HOME/.config/systemd/user"
-    # Escape the loop variable so it is expanded by the generated service,
-    # not by this installer heredoc (which runs with nounset enabled).
     cat > "$HOME/.config/systemd/user/csp-wineserver.service" << EOF
 [Unit]
 Description=Wine server pre-warm for CSP
-After=default.target
 
 [Service]
 Type=simple
-Environment=PATH=$WINE_DIR/bin:/usr/bin
-Environment=WINEPREFIX=$WINEPREFIX
-Environment=WINESERVER=$WINESERVER_BIN
+Environment="PATH=$WINE_DIR/bin:/usr/bin"
+Environment="WINEPREFIX=$WINEPREFIX"
+Environment="WINESERVER=$WINESERVER_BIN"
 Environment=WINEDEBUG=-all
-ExecStartPre=-$WINESERVER_BIN -k
-ExecStartPre=-/usr/bin/bash -c 'for d in "$WINEPREFIX/drive_c/users/$(whoami)/Documents/CELSYS" "$WINEPREFIX/drive_c/users/$(whoami)/AppData/Roaming/CELSYS" "$WINEPREFIX/drive_c/users/$(whoami)/AppData/Local/CELSYS"; do [ -d "\$d" ] && find "\$d" -type f \( -name "*.sqlite" -o -name "*.db" \) -exec cat {} + > /dev/null 2>&1; done'
-ExecStart=$WINESERVER_BIN -f -p
-Restart=always
+ExecStartPre=-:/usr/bin/bash -c 'for d in "\$WINEPREFIX/drive_c/users/%u"/{Documents,AppData/Roaming,AppData/Local}/CELSYS; do if [ -d "\$d" ]; then find "\$d" -type f "(" -name "*.sqlite" -o -name "*.db" ")" -exec cat {} + >/dev/null; fi; done'
+ExecStart="$WINESERVER_BIN" -f -p
+Restart=on-failure
 RestartSec=5s
 
 [Install]
 WantedBy=default.target
 EOF
+}
+
+_copy_patch() {
+    cmp -s "$1" "$2" || cp --remove-destination -- "$1" "$2"
+}
+
+_install_runtime_patches() {
+    local dcomp="$SCRIPT_DIR/patches/dcomp/dcomp.dll"
+    local pthread="$SCRIPT_DIR/patches/dcomp/libwinpthread-1.dll"
+    ensure_asset "patches/dcomp/dcomp.dll" "$dcomp"
+    ensure_asset "patches/dcomp/libwinpthread-1.dll" "$pthread"
+    [[ -s "$dcomp" && -s "$pthread" ]] || die "missing dcomp.dll or libwinpthread-1.dll"
+    mkdir -p "$SYS32" "$LAUNCHER_DIR"
+    _copy_patch "$dcomp" "$LAUNCHER_DIR/dcomp.dll"
+    _copy_patch "$dcomp" "$SYS32/dcomp.dll"
+    _copy_patch "$pthread" "$SYS32/libwinpthread-1.dll"
+    run wine reg add "HKCU\\Software\\Wine\\DllOverrides" /v "dcomp" /t REG_SZ /d "native,builtin" /f || warn "failed to set dcomp override"
+    ok "dcomp.dll (login/store panels)"
+    _install_patches
 }
 
 _install_patches() {
@@ -844,14 +925,13 @@ _install_patches() {
         local _wine_unix="$WINE_DIR/lib/wine/x86_64-unix"
         [[ -d "$_wine_unix" ]] || _wine_unix="$WINE_DIR/lib64/wine/x86_64-unix"
 
-        if [[ -d "$_wine_win" ]]; then
+        if [[ -d "$_wine_win" && -d "$_wine_unix" ]]; then
             for dll in mfplat.dll mfreadwrite.dll winegstreamer.dll; do
-                [[ -f "$_patches_win/$dll" ]] && cp "$_patches_win/$dll" "$_wine_win/$dll" && cp "$_patches_win/$dll" "$SYS32/$dll"
+                _copy_patch "$_patches_win/$dll" "$_wine_win/$dll"
+                _copy_patch "$_patches_win/$dll" "$SYS32/$dll"
             done
+            _copy_patch "$_patches_unix/winegstreamer.so" "$_wine_unix/winegstreamer.so"
             _ok=1
-        fi
-        if [[ -d "$_patches_unix" ]] && [[ -d "$_wine_unix" ]]; then
-            [[ -f "$_patches_unix/winegstreamer.so" ]] && cp "$_patches_unix/winegstreamer.so" "$_wine_unix/winegstreamer.so"
         fi
     fi
 
@@ -878,7 +958,7 @@ REGEOF
 }
 
 # existing install found and no mode flag given -- ask what to do
-if [[ $UPDATE_ONLY -eq 0 ]] && [[ $UPDATE_WINE -eq 0 ]] && [[ -f "$LAUNCH_SCRIPT" ]]; then
+if [[ $DRY_RUN -eq 0 && $UPDATE_ONLY -eq 0 && $UPDATE_WINE -eq 0 && -f "$LAUNCH_SCRIPT" ]]; then
     _found_wine=$(_detect_installed_wine || echo "unknown")
     echo ""
     echo -e "  ${YELLOW}${BOLD}existing CSPenguin install found${RESET} ${DIM}(Wine $_found_wine, $LAUNCHER_DIR)${RESET}"
@@ -904,6 +984,7 @@ fi
 if [[ $UPDATE_ONLY -eq 1 || $UPDATE_WINE -eq 1 ]] && [[ ! -f "$LAUNCH_SCRIPT" ]]; then
     _flag_name="--update"
     [[ $UPDATE_WINE -eq 1 ]] && _flag_name="--update-wine"
+    (( ! DRY_RUN )) || die "$_flag_name requires an existing CSPenguin installation"
     echo ""
     echo -e "  ${YELLOW}${BOLD}no existing CSPenguin install found${RESET} ${DIM}($LAUNCHER_DIR)${RESET}"
     echo "  $_flag_name needs an existing install to update."
@@ -934,6 +1015,10 @@ if [[ $UPDATE_WINE -eq 1 ]]; then
         || die "could not detect installed Wine version from $LAUNCH_SCRIPT"
     info "currently installed:     Wine $_current_wine"
     info "this installer supports: Wine $WINE_VERSION"
+    if (( DRY_RUN )); then
+        ok "Wine $_current_wine -> $WINE_VERSION, matching patches and launchers (dry run)"
+        exit 0
+    fi
 
     # informational only -- let the user know if upstream has moved past
     # what this installer currently supports
@@ -941,10 +1026,10 @@ if [[ $UPDATE_WINE -eq 1 ]]; then
     _upstream_latest=$(_latest_kron4ek_wine || true)
     if [[ -n "$_upstream_latest" ]] && [[ "$_upstream_latest" != "$WINE_VERSION" ]]; then
         warn "Wine $_upstream_latest is available upstream, but this installer's patches are only tested against Wine $WINE_VERSION"
-        info "check https://github.com/parka6060/CSPenguin-Installer for an updated installer script"
+        info "check https://github.com/$REPO for an updated installer script"
     fi
 
-    if [[ "$_current_wine" == "$WINE_VERSION" ]]; then
+    if [[ "$_current_wine" == "$WINE_VERSION" && -x "$WINE_BIN" && -x "$WINESERVER_BIN" ]]; then
         echo ""
         echo -e "  ${YELLOW}${BOLD}already at supported Wine $WINE_VERSION${RESET} ${DIM}-- nothing to update${RESET}"
         echo ""
@@ -972,6 +1057,8 @@ if [[ $UPDATE_WINE -eq 1 ]]; then
             _log "downgrade confirmation ($_current_wine -> $WINE_VERSION): answer='${_confirm:-<empty/timeout>}'"
             [[ "$_confirm" =~ ^[Yy]$ ]] || { info "cancelled"; exit 0; }
             ok "downgrading Wine $_current_wine -> $WINE_VERSION"
+        elif [[ "$_current_wine" == "$WINE_VERSION" ]]; then
+            info "repairing incomplete Wine $WINE_VERSION runtime"
         else
             ok "upgrading Wine $_current_wine -> $WINE_VERSION"
         fi
@@ -998,39 +1085,22 @@ if [[ $UPDATE_WINE -eq 1 ]]; then
             fi
         fi
 
-        # clean up old Wine version
-        _old_wine_dir="$LAUNCHER_DIR/wine-${_current_wine}"
-        if [[ -d "$_old_wine_dir" ]] && [[ "$_old_wine_dir" != "$WINE_DIR" ]]; then
-            rm -rf "$_old_wine_dir"
-            info "removed old Wine ${_current_wine}"
-        fi
-
         export PATH="$WINE_DIR/bin:$PATH"
         export WINEPREFIX WINEARCH WINESERVER="$WINESERVER_BIN"
 
-        # dcomp (login/store panels) – always needed
-        DCOMP_DLL="$SCRIPT_DIR/patches/dcomp/dcomp.dll"
-        PTHREAD_DLL="$SCRIPT_DIR/patches/dcomp/libwinpthread-1.dll"
-        ensure_asset "patches/dcomp/dcomp.dll"          "$DCOMP_DLL"
-        ensure_asset "patches/dcomp/libwinpthread-1.dll" "$PTHREAD_DLL"
-        [[ -f "$DCOMP_DLL" ]] || die "dcomp.dll not found"
-        cp "$DCOMP_DLL"    "$LAUNCHER_DIR/dcomp.dll"
-        mkdir -p "$SYS32"
-        cp "$DCOMP_DLL"    "$SYS32/dcomp.dll"
-        cp "$PTHREAD_DLL"  "$SYS32/libwinpthread-1.dll"
-        run wine reg add "HKCU\\Software\\Wine\\DllOverrides" /v "dcomp" /t REG_SZ /d "native,builtin" /f || true
-        ok "dcomp.dll (login/store panels)"
-
-        _install_patches
+        _install_runtime_patches
 
         _write_launchers
         info "launcher scripts regenerated"
 
+        _old_wine_dir="$LAUNCHER_DIR/wine-${_current_wine}"
+        if [[ -d "$_old_wine_dir" && "$_old_wine_dir" != "$WINE_DIR" ]]; then
+            rm -rf -- "$_old_wine_dir"
+            info "removed old Wine ${_current_wine}"
+        fi
+
         # refresh desktop database
         update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
-
-        # kill old wineserver, start new one
-        "$WINESERVER_BIN" -k 2>/dev/null || true
 
         ok "update to Wine ${WINE_VERSION} complete!"
         exit 0
@@ -1039,23 +1109,20 @@ fi
 
 # --update: skip install steps, just regenerate launch scripts + config
 if [[ $UPDATE_ONLY -eq 1 ]]; then
-    # WINE_VERSION above is the pin, not necessarily what's on disk -- if it
-    # doesn't exist, fall back to whatever Wine version is actually installed.
-    if [[ ! -d "$WINE_DIR" ]]; then
-        _installed_wine=$(_detect_installed_wine || true)
-        if [[ -n "$_installed_wine" ]] && [[ -d "$LAUNCHER_DIR/wine-${_installed_wine}" ]]; then
-            WINE_VERSION="$_installed_wine"
-            WINE_DIR="$LAUNCHER_DIR/wine-${WINE_VERSION}"
-            WINE_BIN="$WINE_DIR/bin/wine"
-            WINESERVER_BIN="$WINE_DIR/bin/wineserver"
-            FREETYPE_DIR="$WINE_DIR/lib/freetype2-${FREETYPE_VERSION}"
-        fi
+    # --update follows the launcher, even if another runtime is also present.
+    _installed_wine=$(_detect_installed_wine || true)
+    if [[ -n "$_installed_wine" ]]; then
+        WINE_VERSION="$_installed_wine"
+        WINE_DIR="$LAUNCHER_DIR/wine-${WINE_VERSION}"
+        WINE_BIN="$WINE_DIR/bin/wine"
+        WINESERVER_BIN="$WINE_DIR/bin/wineserver"
+        FREETYPE_DIR="$WINE_DIR/lib/freetype2-${FREETYPE_VERSION}"
     fi
 
     export PATH="$WINE_DIR/bin:$PATH"
     export WINEPREFIX WINEARCH WINESERVER="$WINESERVER_BIN"
 
-    if [[ ! -d "$WINE_DIR" ]]; then
+    if [[ ! -x "$WINE_BIN" || ! -x "$WINESERVER_BIN" ]]; then
         die "Wine not found at $WINE_DIR — run a full install first"
     fi
     if [[ ! -f "$CSP_INSTALL_PATH" ]]; then
@@ -1067,23 +1134,28 @@ if [[ $UPDATE_ONLY -eq 1 ]]; then
     echo -e "  ${DIM}regenerating launch scripts, config, and service${RESET}"
     echo ""
 
-    # registry tweaks
+    TOTAL_STEPS=3
     step "configuration"
-    run wine reg add "HKCU\\Software\\Wine\\WineDbg" /v ShowCrashDialog /t REG_DWORD /d 0 /f || true
-    run wine reg add "HKLM\\System\\CurrentControlSet\\Services\\PlugPlay" /v Start /t REG_DWORD /d 4 /f || true
-    run wine reg add "HKLM\\System\\CurrentControlSet\\Services\\WineBus" /v Start /t REG_DWORD /d 4 /f || true
-    cat > "$WINEPREFIX/dxvk.conf" << 'DXVKEOF'
+    if (( DRY_RUN )); then
+        ok "registry, DXVK, fonts, FreeType, Gecko and patches (dry run)"
+    else
+        run wine reg add "HKCU\\Software\\Wine\\WineDbg" /v ShowCrashDialog /t REG_DWORD /d 0 /f || true
+        run wine reg add "HKLM\\System\\CurrentControlSet\\Services\\PlugPlay" /v Start /t REG_DWORD /d 4 /f || true
+        run wine reg add "HKLM\\System\\CurrentControlSet\\Services\\WineBus" /v Start /t REG_DWORD /d 4 /f || true
+        if [[ ! -s "$WINEPREFIX/dxvk.conf" ]]; then
+            cat > "$WINEPREFIX/dxvk.conf" << 'DXVKEOF'
 dxgi.deferSurfaceCreation = True
 dxvk.enableGraphicsPipelineLibrary = True
 dxvk.numCompilerThreads = 0
 dxvk.maxChunkSize = 16
 DXVKEOF
-    ok "registry + dxvk.conf"
-    install_cjk_font_fix
-    _bundle_freetype
-    _install_gecko
-
-    # fall through to step 6 and step 7, heh 6 7 >:D
+        fi
+        ok "registry + dxvk.conf"
+        install_cjk_font_fix
+        _bundle_freetype
+        _install_gecko
+        _install_runtime_patches
+    fi
 fi
 
 if [[ $UPDATE_ONLY -eq 0 ]]; then
@@ -1102,7 +1174,7 @@ echo -e "      \___)=(___/  ${DIM}and set system limits.${RESET}"
 echo ""
 echo ""
 echo -e "  ${BOLD}Which version of Clip Studio Paint?${RESET}"
-echo "    1) 5.1.2 (latest)"
+echo "    1) 5.1.2"
 echo "    2) 5.0.4 (perpetual)"
 echo "    3) 4.1.0"
 echo "    4) 4.0.10 (perpetual)"
@@ -1116,7 +1188,7 @@ echo ""
 
 CSP_VERSION="" CSP_URL="" CSP_EXE_NAME=""
 while true; do
-    read -rp "  choice [1]: " choice </dev/tty
+    if (( DRY_RUN )); then choice=1; else read -rp "  choice [1]: " choice </dev/tty; fi
     choice="${choice:-1}"
     case "$choice" in
         1) CSP_VERSION="512"; break ;;
@@ -1167,7 +1239,13 @@ command -v wmctrl >/dev/null 2>&1 || _missing+=(wmctrl)
 command -v xprop >/dev/null 2>&1 || _missing+=(xprop)
 command -v file >/dev/null 2>&1 || _missing+=(file)
 command -v cabextract >/dev/null 2>&1 || _missing+=(cabextract)
-_gst_ok         || _missing+=("gstreamer plugins")
+if (( DRY_RUN )); then
+    # gst-inspect creates a registry under XDG_CACHE_HOME even with updates disabled.
+    command -v gst-inspect-1.0 >/dev/null || _missing+=("gstreamer tools")
+    info "skipping GStreamer plugin scan (dry run)"
+else
+    _gst_ok || _missing+=("gstreamer plugins")
+fi
 
 if [[ ${#_missing[@]} -gt 0 ]]; then
     warn "missing: ${_missing[*]}"
@@ -1175,8 +1253,12 @@ if [[ ${#_missing[@]} -gt 0 ]]; then
     if [[ "$_pm" == "unknown" ]]; then
         die "unsupported distro, install wget, curl, and gstreamer plugins manually"
     fi
-    printf "  ${TEAL}│${RESET} " || true
-    read -rp "  install automatically? [Y/n]: " _ans </dev/tty
+    if (( DRY_RUN )); then
+        _ans=y
+    else
+        printf '  %b│%b ' "$TEAL" "$RESET" || true
+        read -rp "  install automatically? [Y/n]: " _ans </dev/tty
+    fi
     if [[ "${_ans:-y}" =~ ^[Yy]$ ]]; then
         if [[ $DRY_RUN -eq 1 ]]; then
             ok "dependencies (dry run)"
@@ -1204,7 +1286,7 @@ fi
 
 _wine_tar="$DOWNLOAD_DIR/wine-${WINE_VERSION}-amd64.tar.xz"
 _need_wine=0
-[[ ! -x "$WINE_BIN" ]] && _need_wine=1
+[[ -x "$WINE_BIN" && -x "$WINESERVER_BIN" ]] || _need_wine=1
 
 if [[ -n "${CSP_URL:-}" ]]; then
     download_progress "Clip Studio Paint" "$CSP_URL" "$DOWNLOAD_DIR/$CSP_EXE_NAME"
@@ -1235,13 +1317,18 @@ _queue_dl() {
     _dl_tmps+=("$tmp")
 }
 
-[[ $_need_wine -eq 1 ]] && _queue_dl "Wine ${WINE_VERSION}" "$WINE_URL" "$_wine_tar" \
-                         || ok "Wine ${WINE_VERSION} (cached)"
+if (( _need_wine )); then
+    _queue_dl "Wine ${WINE_VERSION}" "$WINE_URL" "$_wine_tar"
+else
+    ok "Wine ${WINE_VERSION} (cached)"
+fi
 _queue_dl "WebView2 Runtime" "$WEBVIEW2_URL" "$DOWNLOAD_DIR/MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
-_queue_dl "winetricks" "$WINETRICKS_URL" "$WINETRICKS_BIN"
+if (( ! SKIP_WINETRICKS )); then
+    _queue_dl "winetricks" "$WINETRICKS_URL" "$WINETRICKS_BIN"
+fi
 
 if [[ ${#_dl_pids[@]} -gt 0 ]]; then
-    _frames=('|' '/' '-' '\')
+    _frames=('|' '/' '-' "\\")
     _i=0
     _remaining=${#_dl_pids[@]}
     while [[ $_remaining -gt 0 ]]; do
@@ -1274,7 +1361,7 @@ if [[ $_need_wine -eq 1 ]] && [[ $DRY_RUN -eq 0 ]]; then
 fi
 
 if [[ $DRY_RUN -eq 0 ]]; then
-    chmod +x "$WINETRICKS_BIN"
+    if (( ! SKIP_WINETRICKS )); then chmod +x "$WINETRICKS_BIN"; fi
     export PATH="$WINE_DIR/bin:$PATH"
 fi
 
@@ -1294,10 +1381,13 @@ info "setting up a fresh Wine environment for CSP."
 if [[ $DRY_RUN -eq 0 ]]; then
     export WINEPREFIX WINEARCH WINESERVER="$WINESERVER_BIN"
     "$WINESERVER_BIN" -k 2>/dev/null || true
-    wineserver -k 2>/dev/null || true
-    sleep 0.5
+    _started_prefix=1
 fi
-wait_for "initialising prefix" env WINEDEBUG=-all wineboot --init
+# Use this runtime's loader explicitly. During initialisation Wine can block
+# on Mono/Gecko dialogs until startup times out (kernel32.dll, exit 53).
+# The overrides apply only to this command; .NET and Gecko follow in step 4.
+wait_for "initialising prefix" env WINEDEBUG=-all WINEDLLOVERRIDES="mscoree,mshtml=" \
+    "$WINE_BIN" wineboot.exe --init
 
 if [[ $DRY_RUN -eq 1 ]]; then
     ok "esync file limits (dry run)"
@@ -1382,21 +1472,7 @@ if [[ $DRY_RUN -eq 1 ]]; then
     ok "mfplat + winegstreamer (video export)"
     ok "CJK font: WenQuanYi Micro Hei (dry run)"
 else
-    mkdir -p "$LAUNCHER_DIR"
-
-    DCOMP_DLL="$SCRIPT_DIR/patches/dcomp/dcomp.dll"
-    PTHREAD_DLL="$SCRIPT_DIR/patches/dcomp/libwinpthread-1.dll"
-    ensure_asset "patches/dcomp/dcomp.dll"          "$DCOMP_DLL"
-    ensure_asset "patches/dcomp/libwinpthread-1.dll" "$PTHREAD_DLL"
-    [[ -f "$DCOMP_DLL" ]] || die "dcomp.dll not found"
-
-    cp "$DCOMP_DLL"    "$LAUNCHER_DIR/dcomp.dll"
-    cp "$DCOMP_DLL"    "$SYS32/dcomp.dll"
-    cp "$PTHREAD_DLL"  "$SYS32/libwinpthread-1.dll"
-    run wine reg add "HKCU\\Software\\Wine\\DllOverrides" /v "dcomp" /t REG_SZ /d "native,builtin" /f || warn "failed to set dcomp override"
-    ok "dcomp.dll (login/store panels)"
-
-    _install_patches
+    _install_runtime_patches
     install_cjk_font_fix
 fi
 
@@ -1406,28 +1482,30 @@ step "install CSP"
 
 if [[ $DRY_RUN -eq 1 ]]; then
     ok "WebView2 Runtime (dry run)"
-    gap
-    msg "${BOLD}press enter to launch the CSP installer.${RESET}"
-    msg "${DIM}complete the installer as normal.${RESET}"
-    gap
-    printf "  ${TEAL}│${RESET}   " || true
-    read -rp "press enter to continue..." </dev/tty
     ok "Clip Studio Paint (dry run)"
 else
-    info "installing WebView2 (for login/store panels)."
-    warn "WebView2 will flash open briefly, that's normal"
-    env WINEDEBUG=-all WINEDLLOVERRIDES="winemenubuilder.exe=d" \
-        wine "$DOWNLOAD_DIR/MicrosoftEdgeWebView2RuntimeInstallerX64.exe" >> "$LOG_FILE" 2>&1 &
-    wait $! || warn "WebView2 installer exited with an error"
-    env WINEDEBUG=-all wineserver -k 2>/dev/null || true
-    sleep 1
-    ok "WebView2 Runtime"
+    if _webview2_ready; then
+        ok "WebView2 Runtime (already installed)"
+    else
+        info "installing WebView2 (for login/store panels)."
+        _webview_status=0
+        env WINEDEBUG=-all WINEDLLOVERRIDES="winemenubuilder.exe=d" \
+            timeout -k 10s 180s "$WINE_BIN" "$DOWNLOAD_DIR/MicrosoftEdgeWebView2RuntimeInstallerX64.exe" /silent /install \
+            >> "$LOG_FILE" 2>&1 || _webview_status=$?
+        _log "WebView2 installer exit: $_webview_status"
+        if _webview2_ready; then
+            ok "WebView2 Runtime"
+        else
+            warn "WebView2 Runtime not detected (installer exit $_webview_status). Login and the store may not work."
+        fi
+        "$WINESERVER_BIN" -k 2>/dev/null || true
+    fi
 
     gap
     msg "${BOLD}press enter to launch the CSP installer.${RESET}"
     msg "${DIM}complete the installer as normal.${RESET}"
     gap
-    printf "  ${TEAL}│${RESET}   " || true
+    printf '  %b│%b   ' "$TEAL" "$RESET" || true
     read -rp "press enter to continue..." </dev/tty
     info "CSP installer running, come back when done..."
     env WINEDEBUG=-all WINEDLLOVERRIDES="winemenubuilder.exe=d" \
@@ -1500,7 +1578,7 @@ mkdir -p "$HOME/.local/share/applications"
 cat > "$DESKTOP_FILE" << EOF
 [Desktop Entry]
 Name=Clip Studio Paint
-Exec=$LAUNCH_SCRIPT %f
+Exec="$LAUNCH_SCRIPT" %f
 Terminal=false
 Type=Application
 Categories=Graphics;
@@ -1512,7 +1590,7 @@ EOF
 cat > "$DESKTOP_STUDIO" << EOF
 [Desktop Entry]
 Name=CLIP STUDIO
-Exec=$LAUNCHER_STUDIO
+Exec="$LAUNCHER_STUDIO"
 Terminal=false
 Type=Application
 Categories=Graphics;
@@ -1527,7 +1605,7 @@ if [[ "${XDG_CURRENT_DESKTOP:-}" == *"KDE"* ]]; then
     cp "$DESKTOP_FILE"   "$HOME/Desktop/clipstudiopaint.desktop" 2>/dev/null || true
     cp "$DESKTOP_STUDIO" "$HOME/Desktop/clipstudio.desktop"      2>/dev/null || true
 
-    _kwinrc="$HOME/.config/kwinrulesrc"
+    _kwinrc="${XDG_CONFIG_HOME:-$HOME/.config}/kwinrulesrc"
     _kwc="" _krc=""
     if command -v kwriteconfig6 >/dev/null 2>&1; then
         _kwc=kwriteconfig6; _krc=kreadconfig6
@@ -1558,7 +1636,7 @@ if [[ "${XDG_CURRENT_DESKTOP:-}" == *"KDE"* ]]; then
             local uuid="$1" rules count
             rules=$($_krc --file kwinrulesrc --group General --key rules 2>/dev/null || true)
             count=$($_krc --file kwinrulesrc --group General --key count 2>/dev/null || echo 0)
-            if [[ "$rules" != *"$uuid"* ]]; then
+            if [[ ",$rules," != *",$uuid,"* ]]; then
                 local new_rules="${rules:+$rules,}$uuid"
                 $_kwc --file kwinrulesrc --group General --key count "$((count + 1))"
                 $_kwc --file kwinrulesrc --group General --key rules "$new_rules"
@@ -1573,7 +1651,7 @@ if [[ "${XDG_CURRENT_DESKTOP:-}" == *"KDE"* ]]; then
         _csp_uuid=""
         _is_old_rule=0
         if grep -q "CSPenguin:" "$_kwinrc" 2>/dev/null; then
-            _csp_uuid=$(awk -F'[][]' '/^\[/{grp=$2} /CSPenguin:/{print grp; exit}' "$_kwinrc" 2>/dev/null || true)
+            _csp_uuid=$(awk -F'[][]' '/^\[/{grp=$2} grp ~ /^cspenguin-/ && /^Description=CSPenguin: CSP (below for popups|subwindows on top)$/{print grp; exit}' "$_kwinrc" 2>/dev/null || true)
             if [[ -n "$_csp_uuid" ]]; then
                 _below_val=$($_krc --file kwinrulesrc --group "$_csp_uuid" --key below 2>/dev/null || true)
                 [[ "$_below_val" == "true" ]] && _is_old_rule=1
@@ -1581,6 +1659,7 @@ if [[ "${XDG_CURRENT_DESKTOP:-}" == *"KDE"* ]]; then
         fi
 
         if [[ -n "$_csp_uuid" ]]; then
+            _register_kwin_rule "$_csp_uuid"
             if [[ $_is_old_rule -eq 1 ]]; then
                 warn "migrating old CSPenguin window rule..."
                 _write_kwin_subwindow_rule "$_csp_uuid"
@@ -1627,15 +1706,15 @@ THUMBNAILER_BIN="$HOME/.local/bin/clip-thumbnailer"
 ensure_asset "patches/thumbnailer/clip-thumbnailer" "$THUMBNAILER_SRC"
 
 mkdir -p "$HOME/.local/bin"
-if [[ -x "$THUMBNAILER_BIN" ]]; then
-    ok ".clip thumbnails (already installed)"
-else
+if [[ ! -x "$THUMBNAILER_BIN" ]] || ! cmp -s "$THUMBNAILER_SRC" "$THUMBNAILER_BIN"; then
     install -Dm755 "$THUMBNAILER_SRC" "$THUMBNAILER_BIN"
+fi
 
-    _MIME_DIR="$HOME/.local/share/mime"
-    mkdir -p "$_MIME_DIR/packages"
-    if [[ ! -f "$_MIME_DIR/packages/clip.xml" ]]; then
-        cat > "$_MIME_DIR/packages/clip.xml" << 'MIMEEOF'
+# A previous install can have a working binary but no MIME or thumbnailer entry.
+_MIME_DIR="$HOME/.local/share/mime"
+mkdir -p "$_MIME_DIR/packages"
+if [[ ! -s "$_MIME_DIR/packages/clip.xml" ]]; then
+    cat > "$_MIME_DIR/packages/clip.xml" << 'MIMEEOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
   <mime-type type="application/x-clip">
@@ -1644,21 +1723,22 @@ else
   </mime-type>
 </mime-info>
 MIMEEOF
-        update-mime-database "$_MIME_DIR" 2>/dev/null || true
-    fi
+fi
+if [[ ! -s "$_MIME_DIR/mime.cache" || "$_MIME_DIR/packages/clip.xml" -nt "$_MIME_DIR/mime.cache" ]]; then
+    update-mime-database "$_MIME_DIR" 2>/dev/null || warn "could not refresh the MIME database"
+fi
 
-    _THUMB_DIR="$HOME/.local/share/thumbnailers"
-    mkdir -p "$_THUMB_DIR"
-    if [[ ! -f "$_THUMB_DIR/clip.thumbnailer" ]]; then
-        cat > "$_THUMB_DIR/clip.thumbnailer" << THUMBEOF
+_THUMB_DIR="$HOME/.local/share/thumbnailers"
+mkdir -p "$_THUMB_DIR"
+if [[ ! -s "$_THUMB_DIR/clip.thumbnailer" ]]; then
+    cat > "$_THUMB_DIR/clip.thumbnailer" << THUMBEOF
 [Thumbnailer Entry]
 TryExec=$THUMBNAILER_BIN
-Exec=$THUMBNAILER_BIN %i %o
+Exec="$THUMBNAILER_BIN" %i %o
 MimeType=application/x-clip;
 THUMBEOF
-    fi
-    ok ".clip thumbnails + MIME type"
 fi
+ok ".clip thumbnails + MIME type"
 
 fi
 
@@ -1675,13 +1755,17 @@ if pgrep -fi huion >/dev/null 2>&1; then
 fi
 
 info "pre-warming the wineserver at login"
-info "reduces startup time by ~5-10s."
+info "keeps Wine ready and loads material databases once per login."
 gap
-if [[ $UPDATE_ONLY -eq 1 ]] && systemctl --user is-enabled csp-wineserver.service &>/dev/null; then
+if (( DRY_RUN )); then
+    _prewarm=y
+elif [[ $UPDATE_ONLY -eq 1 ]] && systemctl --user is-enabled csp-wineserver.service &>/dev/null; then
     _prewarm="y"
     info "updating existing wineserver service"
+elif (( UPDATE_ONLY )); then
+    _prewarm=n
 else
-    printf "  ${TEAL}│${RESET}   " || true
+    printf '  %b│%b   ' "$TEAL" "$RESET" || true
     read -rp "enable wineserver pre-warm? [Y/n] " _prewarm </dev/tty
 fi
 if [[ "${_prewarm,,}" != "n" ]]; then
@@ -1699,7 +1783,11 @@ else
     ok "wineserver pre-warm skipped"
 fi
 
-_install_ok=1
+_started_prefix=0
+if (( DRY_RUN )); then
+    ok "dry run complete; no changes made"
+    exit 0
+fi
 
 _divider=$(printf '━%.0s' $(seq 1 46))
 echo ""
@@ -1724,7 +1812,7 @@ echo -e "                   (Dolphin: Configure Dolphin > Interface > Previews"
 echo -e "                    > tick \"Clip Studio Paint File\", then restart Dolphin)"
 echo ""
 echo -e "  ${DIM}something not working? open an issue at${RESET}"
-echo -e "  ${DIM}https://github.com/parka6060/CSPenguin-Installer${RESET}"
+echo -e "  ${DIM}https://github.com/$REPO/issues${RESET}"
 echo ""
 echo -e "  ${DIM}installer by https://eninabox.art${RESET}"
 echo ""

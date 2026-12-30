@@ -1,14 +1,16 @@
+# CSPenguin-Installer
+
+This is a community fork of [parka6060/CSPenguin-Installer](https://github.com/parka6060/CSPenguin-Installer) for running CLIP STUDIO PAINT on Linux. Please report problems with this version in [the fork's issue tracker](https://github.com/willyouallow/CSPenguin-Installer/issues).
+
 ![CSP running on Linux](assets/Screenshot_20260318_041049.png)
 
-# video tutorial 👇
+## Original video tutorial
 
 [![Watch the tutorial](https://img.youtube.com/vi/iYhEm32Lr4Y/maxresdefault.jpg)](https://www.youtube.com/watch?v=iYhEm32Lr4Y)
 
 **CSPenguin-Installer** is an install script and patch set for CLIP STUDIO PAINT. It fixes the **asset store, login panels, file thumbnails, and timelapse/animation export** all while being very easy to install.
 
-The current project is **functional**! Thank you for those who reported issues when testing the script. If you have any issues during install please submit a report under the issues tab of the project.
-
-Supports CSP 4.x & 5.x at the moment.
+The installer targets CSP 4.x and 5.x. Older versions in the menu are experimental.
 
 ## Requirements
 
@@ -19,21 +21,25 @@ Everything else (Wine, Winetricks, GStreamer plugins) is detected and installed 
 
 ## Install
 
+Close Clip Studio and Paint before changing an existing installation. Back up your materials and settings first.
+
 One-liner via curl:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/parka6060/CSPenguin-Installer/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/willyouallow/CSPenguin-Installer/main/install.sh | bash
 ```
 
 Or clone the repo via:
 
 ```bash
-git clone https://github.com/parka6060/CSPenguin-Installer.git
+git clone https://github.com/willyouallow/CSPenguin-Installer.git
 cd CSPenguin-Installer
 ./install.sh
 ```
 
-The script downloads CSP and WebView2, sets up a Wine prefix, installs dependencies, applies patches, and creates desktop entries. You'll walk through the CSP installer when it pops up and pick a version (5.0.4 or 4.1.0) You can also bring your own installer via link or file.
+Select a CSP version or supply your own installer by URL or local path. The script downloads the required files, sets up a Wine prefix, applies patches and creates desktop entries. Complete the graphical CSP setup when it opens. Keep an internet connection available: Winetricks queries GitHub for the latest DXVK and VKD3D versions even when older archives are cached.
+
+`./install.sh --dry-run` previews a fresh install with the default version without prompts or writes. Add `--update` or `--update-wine` to preview that operation on an existing installation. Dry runs skip downloads, the GStreamer plugin scan and service changes.
 
 ## Updating
 
@@ -46,10 +52,10 @@ To refresh your existing installation (reapplies config, patches, and fonts with
 Or via curl:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/parka6060/CSPenguin-Installer/main/install.sh | bash -s -- --update
+curl -fsSL https://raw.githubusercontent.com/willyouallow/CSPenguin-Installer/main/install.sh | bash -s -- --update
 ```
 
-This requires Wine and CSP to already be installed.
+This requires Wine and CSP to already be installed. The update preserves an existing `dxvk.conf` and the current pre-warm opt-in. It repairs missing `.clip` preview registration and restores matching runtime patches. Changed launchers are backed up as `~/.local/share/cspenguin/*.sh.bak.*`. Reapply any custom launcher edits you still need.
 
 ## Updating Wine
 
@@ -64,7 +70,7 @@ _Note: this installs the exact Wine version tested together with its matching pa
 or
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/parka6060/CSPenguin-Installer/main/install.sh | bash -s -- --update-wine
+curl -fsSL https://raw.githubusercontent.com/willyouallow/CSPenguin-Installer/main/install.sh | bash -s -- --update-wine
 ```
 
 
@@ -84,14 +90,14 @@ This will migrate any old rules previous versions created and apply the current 
 2. Wine prefix at `~/.wine-csp`
 3. Corefonts, vcrun2022, and dotnet48 as runtime dependencies, plus a lightweight CJK font (WenQuanYi Micro Hei) for the asset store and brushes.
 4. DXVK + VKD3D
-5. WebView2 Runtime (standalone installer)
+5. WebView2 Runtime (silent standalone installer). Reinstalling CSP reuses the registered runtime if its matching executable exists.
 6. Wine Gecko (the MSHTML/IE engine) installed into the prefix, so any IE-based UI renders instead of showing a blank/grey page
 7. dcomp.dll + libwinpthread-1.dll, a DirectComposition shim + dependency so WebView2 panels render correctly
 8. mfplat/mfreadwrite/winegstreamer patches for timelapse/video export
 9. `.clip` file thumbnails via a native thumbnailer binary (must be enabled in your file manager — on Dolphin/KDE: _Configure Dolphin → Interface → Previews_ → tick "Clip Studio Paint File", then restart Dolphin)
 10. `.clip` file association so double-clicking opens CSP
 11. KDE window rules (KDE only) so ribbon bar dropdowns appear on top of CSP instead of behind it. If this doesn't apply properly you can right click your CSP icon in your taskbar or set up window rules yourself!
-12. A wineserver pre-warm service so CSP launches a bit faster
+12. An optional wineserver service that preloads material databases at login. The launcher skips the library scan when opening a drawing.
 
 > **Note:** `.clip` file thumbnails need to be **enabled in your file manager's preview settings** — on Dolphin/KDE, open _Configure Dolphin → Interface → Previews_ and tick the "Clip Studio Paint File" entry (after running the installer, restart your file manager).
 
@@ -113,19 +119,22 @@ Find the installed version with `ls ~/.local/share/cspenguin/wine-*/`.
 - Timelapse should work 100%, but animation export at non-default framerates could break encoding; not thoroughly tested.
 - Wine updates require an exact matching timelapse patch set; newer upstream Wine releases are not selected automatically.
 - The installer can take a while, especially if downloading dotnet files.
+- If WebView2 takes longer than three minutes, the installer checks for a registered runtime and warns if it is missing. The login and store panels require WebView2.
 
 ## Support
 
 Before opening an issue, please search the existing issues and run debug.sh. Include its output along with your distribution, desktop environment, GPU, and what you were doing when the problem occurred.
 
-I (eninabox) maintain this project on a best-effort basis. I'm not actively developing new features or able to investigate every system specific problem, but I'll still help when the answer is clear, review contributions, and update the supported Wine ver when it brings significant improvements to CSP.
+## Testing
 
-There are also some lovely people who have contributed to answering questions and may be able to help when I can't. Pull requests, community-tested fixes, and people helping each other in the issues are always very welcome!
+Run `bash tests/regression.sh` from the checkout. The offline tests use a temporary home and stand-ins for Wine, system services, downloads and X11. Python 3 enables the interactive installation tests via a pseudo-terminal. Testing CSP itself requires a separate installation.
 
 ## Uninstall
 
+The uninstaller removes the default `~/.wine-csp` prefix, including settings and materials stored inside it. It keeps custom or symlinked prefixes. If you set `WINEPREFIX` during installation, supply the same value when uninstalling. The uninstaller backs up `kwinrulesrc` before removing CSPenguin rules.
+
 ```bash
-curl -fsSL https://raw.githubusercontent.com/parka6060/CSPenguin-Installer/main/uninstall.sh | bash
+curl -fsSL https://raw.githubusercontent.com/willyouallow/CSPenguin-Installer/main/uninstall.sh | bash
 ```
 
 Or if you cloned the repo:

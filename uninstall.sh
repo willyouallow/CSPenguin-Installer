@@ -21,20 +21,24 @@ warn()  { echo "  ! $1"; }
 remove_file() {
     local path="$1" label="${2:-$1}"
     if [[ -f "$path" ]]; then
-        rm -f "$path" && ok "$label removed" || warn "could not remove $label"
+        if rm -f -- "$path"; then ok "$label removed"; else warn "could not remove $label"; fi
     fi
 }
 
 remove_dir() {
     local path="$1" label="${2:-$1}"
     if [[ -d "$path" ]]; then
-        rm -rf "$path" && ok "$label removed" || warn "could not remove $label"
+        if rm -rf -- "$path"; then ok "$label removed"; else warn "could not remove $label"; fi
     fi
 }
 
 echo ""
 echo "  This will remove:"
-echo "  - Wine prefix: $WINEPREFIX"
+if [[ "$WINEPREFIX" == "$HOME/.wine-csp" && ! -L "$WINEPREFIX" ]]; then
+    echo "  - Wine prefix (including settings and materials): $WINEPREFIX"
+else
+    warn "Keeping custom or linked Wine prefix: $WINEPREFIX"
+fi
 echo "  - Launcher + bundled Wine: $LAUNCHER_DIR"
 echo "  - Desktop entries"
 echo "  - Thumbnailer: $THUMBNAILER_BIN"
@@ -42,13 +46,29 @@ echo "  - MIME type, thumbnailer entry"
 echo "  - Wineserver service, esync config"
 echo "  - KDE window rules (if any)"
 echo ""
-read -rp "  Are you sure? [y/N] " confirm
+if [[ -n "${BASH_SOURCE[0]:-}" ]]; then
+    read -rp "  Are you sure? [y/N] " confirm
+else
+    read -rp "  Are you sure? [y/N] " confirm </dev/tty
+fi
 [[ "${confirm,,}" == "y" ]] || { echo "  Aborted."; exit 0; }
 
 echo ""
 
-# wineprefix
-remove_dir "$WINEPREFIX" "wineprefix"
+# Stop the service before removing its executable and prefix.
+if [[ -f "$HOME/.config/systemd/user/csp-wineserver.service" ]]; then
+    if systemctl --user disable --now csp-wineserver.service 2>/dev/null; then
+        ok "wineserver service disabled"
+    else
+        warn "could not disable wineserver service"
+    fi
+    remove_file "$HOME/.config/systemd/user/csp-wineserver.service" "wineserver service file"
+    systemctl --user daemon-reload 2>/dev/null || true
+fi
+
+if [[ "$WINEPREFIX" == "$HOME/.wine-csp" && ! -L "$WINEPREFIX" ]]; then
+    remove_dir "$WINEPREFIX" "wineprefix"
+fi
 
 # desktop entries
 remove_file "$DESKTOP_FILE" "desktop entry (clipstudiopaint)"
@@ -72,40 +92,57 @@ remove_file "$THUMBNAILER_ENTRY" "thumbnailer entry"
 
 # mime type
 if [[ -f "$MIME_FILE" ]]; then
-    rm -f "$MIME_FILE" && ok "MIME type removed" || warn "could not remove MIME type"
+    remove_file "$MIME_FILE" "MIME type"
     update-mime-database "$HOME/.local/share/mime" 2>/dev/null || true
 fi
-
-# wineserver pre-warm service
-if systemctl --user is-enabled csp-wineserver.service &>/dev/null; then
-    systemctl --user disable --now csp-wineserver.service 2>/dev/null && ok "wineserver service disabled" \
-        || warn "could not disable wineserver service"
-fi
-remove_file "$HOME/.config/systemd/user/csp-wineserver.service" "wineserver service file"
-systemctl --user daemon-reload 2>/dev/null || true
 
 # esync config
 remove_file "$HOME/.config/systemd/user.conf.d/cspenguin-limits.conf" "esync systemd config"
 if [[ -f "/etc/security/limits.d/cspenguin.conf" ]]; then
-    sudo rm -f "/etc/security/limits.d/cspenguin.conf" 2>/dev/null && ok "esync limits.d config removed" \
-        || warn "could not remove /etc/security/limits.d/cspenguin.conf (needs root)"
-fi
-
-# KDE window rules
-_kwinrc="$HOME/.config/kwinrulesrc"
-if [[ -f "$_kwinrc" ]] && grep -q "CSPenguin:" "$_kwinrc" 2>/dev/null; then
-    # find and remove CSPenguin rule groups
-    _rules_removed=0
-    for _group in $(grep -B1 "CSPenguin:" "$_kwinrc" | grep '^\[' | tr -d '[]'); do
-        sed -i "/^\[$_group\]/,/^\[/{ /^\[$_group\]/d; /^\[/!d; }" "$_kwinrc"
-        _rules_removed=$((_rules_removed + 1))
-    done
-    if [[ $_rules_removed -gt 0 ]]; then
-        qdbus org.kde.KWin /KWin reconfigure 2>/dev/null || \
-            dbus-send --type=method_call --dest=org.kde.KWin /KWin org.kde.KWin.reconfigure 2>/dev/null || true
-        ok "KDE window rules removed ($_rules_removed rules)"
+    if sudo rm -f "/etc/security/limits.d/cspenguin.conf" 2>/dev/null; then
+        ok "esync limits.d config removed"
+    else
+        warn "could not remove /etc/security/limits.d/cspenguin.conf (needs root)"
     fi
 fi
+
+# KConfig sorts keys, so Description need not follow the group header.
+# Resolve our IDs before rewriting [General], which may precede the rules.
+remove_kwin_rules() (
+    local rc="${XDG_CONFIG_HOME:-$HOME/.config}/kwinrulesrc" tmp backup
+    [[ -f "$rc" && ! -L "$rc" ]] && grep -q '^\[cspenguin-' "$rc" || return 0
+    tmp=$(mktemp "$rc.tmp.XXXXXX")
+    trap 'rm -f -- "$tmp"' EXIT
+    awk '
+        FNR == 1 { group = "" }
+        /^\[/ { group = substr($0, 2, length($0)-2) }
+        NR == FNR {
+            if (group ~ /^cspenguin-/ && /^Description=CSPenguin: (CSP subwindows on top|CSP below for popups|Hide Wine ghost windows)$/)
+                owned[group] = 1
+            if (group == "General" && /^rules=/) n = split(substr($0, 7), ids, ",")
+            next
+        }
+        FNR == 1 {
+            for (i=1; i<=n; i++) {
+                if (ids[i] in owned) { removed++; continue }
+                if (ids[i] != "") { kept = kept (count ? "," : "") ids[i]; count++ }
+            }
+        }
+        group in owned { next }
+        group == "General" && removed && /^rules=/ { print "rules=" kept; next }
+        group == "General" && removed && /^count=/ { print "count=" (count+0); next }
+        { print }
+    ' "$rc" "$rc" > "$tmp"
+    if cmp -s "$rc" "$tmp"; then return 0; fi
+    backup=$(mktemp "$rc.cspenguin-backup.XXXXXX")
+    cp -p -- "$rc" "$backup"
+    chmod --reference="$rc" "$tmp"
+    mv -- "$tmp" "$rc"
+    qdbus org.kde.KWin /KWin reconfigure 2>/dev/null || \
+        dbus-send --type=method_call --dest=org.kde.KWin /KWin org.kde.KWin.reconfigure 2>/dev/null || true
+    ok "CSPenguin window rules removed (backup: $backup)"
+)
+remove_kwin_rules
 
 update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
 kbuildsycoca6 2>/dev/null || kbuildsycoca5 2>/dev/null || true

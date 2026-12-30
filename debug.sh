@@ -1,17 +1,23 @@
 #!/usr/bin/env bash
 WINEPREFIX="${WINEPREFIX:-$HOME/.wine-csp}"
 LAUNCHER_DIR="$HOME/.local/share/cspenguin"
-WINE_BIN="$LAUNCHER_DIR/wine-11.4/bin/wine"
+LAUNCH_SCRIPT="$LAUNCHER_DIR/csp-launch.sh"
+WINE_VERSION=$(grep -m1 -oE 'wine-[0-9]+\.[0-9]+' "$LAUNCH_SCRIPT" 2>/dev/null | head -1)
+WINE_BIN="$LAUNCHER_DIR/${WINE_VERSION:-wine-11.4}/bin/wine"
 SYS32="$WINEPREFIX/drive_c/windows/system32"
 CSP_EXE="$WINEPREFIX/drive_c/Program Files/CELSYS/CLIP STUDIO 1.5/CLIP STUDIO PAINT/CLIPStudioPaint.exe"
 
 ok()   { echo "  + $1"; }
 warn() { echo "  ! $1"; }
 info() { echo "  - $1"; }
+indent() {
+    local text="${1:-none found}"
+    printf '    %s\n' "${text//$'\n'/$'\n    '}"
+}
 
 check() {
     local label="$1" path="$2"
-    [[ -e "$path" ]] && ok "$label" || warn "$label MISSING ($path)"
+    if [[ -e "$path" ]]; then ok "$label"; else warn "$label MISSING ($path)"; fi
 }
 
 echo ""
@@ -20,7 +26,12 @@ grep -E '^(NAME|VERSION)=' /etc/os-release 2>/dev/null | sed 's/^/  /'
 info "kernel: $(uname -r)"
 info "desktop: ${XDG_CURRENT_DESKTOP:-unknown}"
 if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
-    warn "display: Wayland (Wine tablet/pen pressure requires X11 or XWayland)"
+    info "display: Wayland ($WAYLAND_DISPLAY)"
+    if [[ -n "${DISPLAY:-}" ]] && xprop -root _NET_SUPPORTED &>/dev/null; then
+        ok "XWayland available ($DISPLAY)"
+    else
+        warn "XWayland unavailable or not detected; Wine tablet input may be limited"
+    fi
 elif [[ -n "${DISPLAY:-}" ]]; then
     ok "display: X11 ($DISPLAY)"
 else
@@ -36,7 +47,7 @@ if [[ -x "$WINE_BIN" ]]; then
     else
         ok "version: $_ver"
     fi
-    if grep -q 'wine-11.4' "$LAUNCHER_DIR/csp-launch.sh" 2>/dev/null; then
+    if grep -Fq "${WINE_BIN%/wine}" "$LAUNCH_SCRIPT" 2>/dev/null; then
         ok "launch script points to bundled wine"
     else
         warn "launch script may not point to bundled wine"
@@ -45,7 +56,7 @@ if [[ -x "$WINE_BIN" ]]; then
 else
     warn "bundled wine binary not found at $WINE_BIN"
     info "contents of $LAUNCHER_DIR:"
-    ls "$LAUNCHER_DIR/" 2>/dev/null | sed 's/^/    /' || echo "    (directory not found)"
+    find "$LAUNCHER_DIR" -mindepth 1 -maxdepth 1 -printf '    %f\n' 2>/dev/null || echo "    (directory not found)"
 fi
 _sys_wine="$(wine --version 2>/dev/null || echo 'not found')"
 info "system wine: $_sys_wine"
@@ -61,10 +72,11 @@ if [[ -d "$WINEPREFIX" ]]; then
     check "mfplat.dll (sys32)" "$SYS32/mfplat.dll"
     check "mfreadwrite.dll (sys32)" "$SYS32/mfreadwrite.dll"
     check "winegstreamer.dll (sys32)" "$SYS32/winegstreamer.dll"
+    check "CJK font: WenQuanYi Micro Hei" "$WINEPREFIX/drive_c/windows/Fonts/wqy-microhei.ttc"
     _wt_log="$WINEPREFIX/winetricks.log"
     if [[ -f "$_wt_log" ]]; then
-        for pkg in corefonts cjkfonts vcrun2022 dotnet48 dxvk vkd3d; do
-            grep -qx "$pkg" "$_wt_log" && ok "winetricks: $pkg" || warn "winetricks: $pkg NOT in log"
+        for pkg in corefonts vcrun2022 dotnet48 dxvk vkd3d; do
+            if grep -qx "$pkg" "$_wt_log"; then ok "winetricks: $pkg"; else warn "winetricks: $pkg NOT in log"; fi
         done
     else
         warn "winetricks.log not found — winetricks may not have run"
@@ -101,7 +113,7 @@ if [[ "$_nofile" -ge 524288 ]]; then
 else
     warn "file descriptor limit: $_nofile (should be 524288 for esync)"
 fi
-grep -rq 'cspenguin' /etc/security/limits.d/ 2>/dev/null && ok "limits.d entry found" || info "no limits.d entry"
+if [[ -f /etc/security/limits.d/cspenguin.conf ]]; then ok "limits.d entry found"; else info "no limits.d entry"; fi
 
 echo ""
 echo "[vulkan]"
@@ -118,15 +130,15 @@ echo ""
 echo "[tablet drivers]"
 echo "  kernel modules:"
 _modules="$(lsmod | grep -Ei 'wacom|uclogic|hid_huion|tablet')"
-[[ -n "$_modules" ]] && echo "$_modules" | sed 's/^/    /' || echo "    none found"
+indent "$_modules"
 echo "  input devices:"
 _inputdevs="$(grep -A5 -Ei 'wacom|huion|tablet|stylus|pen' /proc/bus/input/devices 2>/dev/null)"
-[[ -n "$_inputdevs" ]] && echo "$_inputdevs" | sed 's/^/    /' || echo "    none found"
+indent "$_inputdevs"
 echo "  xinput:"
 _xinput_list="$(xinput list 2>/dev/null)"
 _xinput_tablets="$(echo "$_xinput_list" | grep -Ei 'wacom|huion|tablet|stylus|pen')"
 if [[ -n "$_xinput_tablets" ]]; then
-    echo "$_xinput_tablets" | sed 's/^/    /'
+    indent "$_xinput_tablets"
     _stylus_line="$(echo "$_xinput_tablets" | grep -Ei 'stylus|pen' | head -1)"
     [[ -z "$_stylus_line" ]] && _stylus_line="$(echo "$_xinput_tablets" | head -1)"
     _dev_id="$(echo "$_stylus_line" | grep -o 'id=[0-9]*' | head -1 | cut -d= -f2)"
@@ -138,7 +150,15 @@ else
     echo "    none found (or xinput not installed)"
 fi
 echo "  packages:"
-if command -v dpkg &>/dev/null; then
+if [[ -f /etc/redhat-release ]] && command -v rpm &>/dev/null; then
+    for pkg in xorg-x11-drv-wacom libwacom libwacom-data; do
+        if rpm -q --quiet "$pkg"; then
+            ok "$pkg: installed"
+        else
+            info "$pkg: not installed"
+        fi
+    done
+elif command -v dpkg &>/dev/null; then
     for pkg in xserver-xorg-input-wacom libwacom2 libwacom-common; do
         if dpkg -l "$pkg" 2>/dev/null | grep -q '^ii'; then
             ok "$pkg: installed"
@@ -147,7 +167,7 @@ if command -v dpkg &>/dev/null; then
         fi
     done
 else
-    info "dpkg not available — skipping package checks"
+    info "skipping package checks on this distribution"
 fi
 
 echo ""

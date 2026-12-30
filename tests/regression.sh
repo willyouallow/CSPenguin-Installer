@@ -1,0 +1,250 @@
+#!/usr/bin/env bash
+# Offline integration tests. Never call the user's Wine, service manager or sudo.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/cspenguin-test.XXXXXX")
+trap 'rm -rf -- "$tmp"' EXIT
+trap 'echo "Failed at line $LINENO" >&2' ERR
+export HOME="$tmp/test home" PATH="$tmp/bin:/usr/bin:/bin"
+export XDG_CONFIG_HOME="$HOME/.config" XDG_CACHE_HOME="$HOME/.cache" XDG_DATA_HOME="$HOME/.local/share"
+export XDG_CURRENT_DESKTOP=niri DISPLAY=:123 WINEPREFIX="$HOME/.wine-csp"
+export DBUS_SESSION_BUS_ADDRESS=unix:path="$tmp/no-bus" XDG_RUNTIME_DIR="$tmp/run"
+export CALLS="$tmp/calls"
+unset WAYLAND_DISPLAY
+mkdir -p "$tmp/bin" "$HOME" "$XDG_RUNTIME_DIR"
+cd "$root"
+for cmd in sudo curl wget systemctl qdbus dbus-send kbuildsycoca5 kbuildsycoca6 \
+           fc-cache update-mime-database update-desktop-database gtk-update-icon-cache \
+           gst-inspect-1.0 wine wineserver winetricks; do
+    cat > "$tmp/bin/$cmd" <<'EOF'
+#!/bin/bash
+echo "${0##*/} $*" >> "$CALLS"
+case ${0##*/} in
+    wget|sudo|curl|wine|wineserver|winetricks|gst-inspect-1.0) exit 1 ;;
+esac
+EOF
+    chmod +x "$tmp/bin/$cmd"
+done
+
+./install.sh --dry-run > "$tmp/plan"
+grep -q 'dry run complete' "$tmp/plan"
+[[ ! -e "$CALLS" && -z $(ls -A "$HOME") ]]
+if ./install.sh --dry-rnu &>/dev/null; then exit 1; fi
+if ./install.sh --update --update-wine &>/dev/null; then exit 1; fi
+if ./install.sh --dry-run --update &>/dev/null; then exit 1; fi
+echo 'ok: fresh dry run, invalid flags and missing installation'
+
+launcher="$XDG_DATA_HOME/cspenguin"
+runtime="$launcher/wine-11.4"
+sys32="$WINEPREFIX/drive_c/windows/system32"
+csp="$WINEPREFIX/drive_c/Program Files/CELSYS/CLIP STUDIO 1.5/CLIP STUDIO PAINT/CLIPStudioPaint.exe"
+ft="$runtime/lib/freetype2-2.13.2"
+mkdir -p "$runtime/bin" "$ft"/{lib32,lib64} "$runtime/lib/wine/"x86_64-{windows,unix} \
+    "$sys32/gecko/2.47.4/wine_gecko" "${csp%/*}" "$HOME/.local/bin" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME/csp-install"
+touch "$csp" "$XDG_CACHE_HOME/csp-install/unrelated.part"
+echo custom > "$WINEPREFIX/dxvk.conf"
+echo 'custom launcher wine-11.4' > "$launcher/csp-launch.sh"
+for lib in lib32 lib64; do echo kept > "$ft/$lib/libfreetype.so.6"; done
+cat > "$runtime/bin/wine" <<'EOF'
+#!/bin/bash
+echo "wine $*" >> "$CALLS"
+if [[ $1 == *CLIPStudioPaint.exe ]]; then
+    echo "$$" > "$HOME/pid"
+    printf '%s\n' "$#" "${2:-}" > "$HOME/args"
+    if [[ ${TEST_WATCHER:-0} == 1 ]]; then
+        for ((i=0; i<100; i++)); do
+            [[ ! -e "$HOME/fullscreen" ]] || exit 19
+            sleep 0.02
+        done
+    fi
+    exit "${WINE_STATUS:-0}"
+fi
+EOF
+cp "$tmp/bin/wineserver" "$runtime/bin/wineserver"
+cat > "$runtime/bin/winepath" <<'EOF'
+#!/bin/bash
+echo "Z:$2"
+EOF
+chmod +x "$runtime/bin/"*
+install -m755 patches/thumbnailer/clip-thumbnailer "$HOME/.local/bin/clip-thumbnailer"
+for flag in --update --update-wine; do
+    ./install.sh "$flag" -n > "$tmp/plan"
+    grep -q 'dry run' "$tmp/plan"
+done
+[[ ! -e "$CALLS" && ! -e "$XDG_CACHE_HOME/csp-install/csp-install.log" ]]
+[[ $(<"$WINEPREFIX/dxvk.conf") == custom && $(<"$ft/lib32/libfreetype.so.6") == kept ]]
+echo 'ok: update previews leave the prefix, runtime and cache untouched'
+
+# Simulate a damaged runtime and bad cached download. Neither an unreadable
+# archive nor a valid archive with missing binaries may destroy the runtime.
+mv "$runtime/bin/wineserver" "$tmp/server"
+archive="$XDG_CACHE_HOME/csp-install/wine-11.4-amd64.tar.xz"
+echo broken > "$archive"
+for kind in corrupt partial; do
+    if [[ $kind == partial ]]; then
+        tar -cf "$archive" -C "$launcher" wine-11.4/bin/wine
+    fi
+    if ./install.sh --update-wine &> "$tmp/error"; then exit 1; fi
+    grep -Eq 'Cannot extract|missing wine or wineserver' "$tmp/error"
+    [[ -x "$runtime/bin/wine" && -f "$ft/lib32/libfreetype.so.6" ]]
+done
+mv "$tmp/server" "$runtime/bin/wineserver"
+echo 'ok: corrupt and incomplete Wine archives leave the previous runtime in place'
+
+./install.sh --update > "$tmp/update"
+grep -q 'custom launcher' "$launcher"/csp-launch.sh.bak.*
+[[ -s "$XDG_DATA_HOME/mime/packages/clip.xml" && -s "$XDG_DATA_HOME/thumbnailers/clip.thumbnailer" ]]
+[[ -e "$XDG_CACHE_HOME/csp-install/unrelated.part" && $(<"$WINEPREFIX/dxvk.conf") == custom ]]
+cmp patches/dcomp/dcomp.dll "$sys32/dcomp.dll"
+cmp patches/x86_64-windows-wine11.4/mfplat.dll "$sys32/mfplat.dll"
+cmp patches/x86_64-unix-wine11.4/winegstreamer.so "$runtime/lib/wine/x86_64-unix/winegstreamer.so"
+grep -Fq "Exec=\"$launcher/csp-launch.sh\" %f" "$XDG_DATA_HOME/applications/clipstudiopaint.desktop"
+unit="$XDG_CONFIG_HOME/systemd/user/csp-wineserver.service"
+grep -q '^Restart=on-failure$' "$unit"
+if grep -q 'wineserver -k' "$unit"; then exit 1; fi
+rm "$sys32/mfplat.dll" "$XDG_DATA_HOME/thumbnailers/clip.thumbnailer"
+: > "$CALLS"
+./install.sh -u > "$tmp/update"
+[[ -s "$XDG_DATA_HOME/thumbnailers/clip.thumbnailer" && -s "$sys32/mfplat.dll" ]]
+if grep -Eq '^(fc-cache|sudo|wineserver) ' "$CALLS"; then exit 1; fi
+backups=("$launcher"/csp-launch.sh.bak.*)
+[[ ${#backups[@]} == 1 ]]
+echo 'ok: update repairs patches and previews, preserves configuration and skips repeated font caching'
+
+bash -n "$launcher/csp-launch.sh"
+bash -n "$launcher/clipstudio-launch.sh"
+cat > "$tmp/bin/xprop" <<'EOF'
+#!/bin/bash
+echo "xprop $*" >> "$CALLS"
+echo "_NET_SUPPORTED(ATOM) = _NET_WM_STATE"
+EOF
+ln -s /usr/bin/false "$tmp/bin/wmctrl"
+chmod +x "$tmp/bin/xprop"
+file="$HOME/drawing 01.clip"
+"$launcher/csp-launch.sh" "$file"
+[[ $(<"$HOME/args") == $'2\nZ:'"$file" && $(grep -c '^xprop ' "$CALLS") == 1 ]]
+status=0
+DISPLAY='' WINE_STATUS=17 "$launcher/csp-launch.sh" || status=$?
+[[ $status == 17 && $(<"$HOME/args") == 1 ]]
+echo 'ok: XWayland without a window list, filenames with spaces and Wine exit status'
+
+rm "$tmp/bin/wmctrl" "$HOME/pid"
+cat > "$tmp/bin/wmctrl" <<'EOF'
+#!/bin/bash
+if [[ $1 == -lp ]]; then
+    echo '0x25 0 1234567 host another application'
+    echo "0x26 0 $(cat "$HOME/pid") host CSP"
+else
+    echo "$*" >> "$HOME/fullscreen"
+fi
+EOF
+cat > "$tmp/bin/xprop" <<'EOF'
+#!/bin/bash
+case "$*" in
+    '-root _NET_SUPPORTED') echo '_NET_SUPPORTED(ATOM) = _NET_CLIENT_LIST' ;;
+    '-root -spy _NET_CLIENT_LIST')
+        while [[ ! -s "$HOME/pid" ]]; do sleep 0.01; done
+        echo '_NET_CLIENT_LIST(WINDOW): window id # 0x25, 0x26'
+        exec sleep 5 ;;
+    *'-spy _NET_WM_STATE') echo '_NET_WM_STATE_FULLSCREEN'; exec sleep 5 ;;
+    *) echo 'clipstudiopaint.exe _NET_WM_STATE_FULLSCREEN' ;;
+esac
+EOF
+chmod +x "$tmp/bin/wmctrl"
+status=0
+TEST_WATCHER=1 timeout 4 "$launcher/csp-launch.sh" || status=$?
+[[ $status == 19 && $(<"$HOME/fullscreen") == '-ir 0x26 -b remove,fullscreen' ]]
+echo 'ok: EWMH events target only the newly launched Wine process'
+
+# The interactive installer reads /dev/tty, including when invoked via curl.
+# Supply a private terminal and exercise failure, installation and reinstall.
+if command -v python3 >/dev/null; then
+    for tool in cabextract unzstd gst-inspect-1.0; do
+        ln -sf /usr/bin/true "$tmp/bin/$tool"
+    done
+    for exe in CSP_512w_setup.exe MicrosoftEdgeWebView2RuntimeInstallerX64.exe; do
+        echo cached > "$XDG_CACHE_HOME/csp-install/$exe"
+    done
+    cat > "$runtime/bin/wine" <<'EOF'
+#!/bin/bash
+echo "${WINEDLLOVERRIDES:-} $*" >> "$CALLS"
+case "$1" in
+    wineboot.exe) exit "${BOOT_CODE:-0}" ;;
+    *MicrosoftEdgeWebView2RuntimeInstallerX64.exe)
+        dest="$WINEPREFIX/drive_c/Program Files (x86)/Microsoft/EdgeWebView/Application/1.2.3.4"
+        mkdir -p "$dest"
+        echo installed > "$dest/msedgewebview2.exe" ;;
+    reg) if [[ $2 == query ]]; then printf '    pv    REG_SZ    1.2.3.4\r\n'; fi ;;
+esac
+EOF
+    # If the installer accidentally invokes the system's wineboot, fail locally.
+    ln -s /usr/bin/false "$tmp/bin/wineboot"
+    run_setup() {
+        : > "$CALLS"
+        timeout 15 python3 -I - > "$tmp/boot" <<'PY'
+import os, pty
+pid, fd = pty.fork()
+if not pid:
+    os.execl('./install.sh', './install.sh', '--skip-winetricks')
+os.write(fd, b'3\n1\n\nn\n')
+while True:
+    try:
+        data = os.read(fd, 8192)
+    except OSError:
+        break
+    if not data:
+        break
+    os.write(1, data)
+raise SystemExit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+PY
+    }
+    status=0
+    BOOT_CODE=53 run_setup || status=$?
+    [[ $status == 1 ]]
+    grep -Fxq 'mscoree,mshtml= wineboot.exe --init' "$CALLS"
+    grep -Fq 'initialising prefix failed (exit 53)' "$tmp/boot"
+    [[ $(grep -c 'ERROR:' "$tmp/boot") == 1 ]]
+    echo 'ok: bundled wineboot, no Mono/Gecko prompts, single diagnostic with exit code'
+    run_setup
+    grep -Fq 'MicrosoftEdgeWebView2RuntimeInstallerX64.exe /silent /install' "$CALLS"
+    grep -Fq 'all done!' "$tmp/boot"
+    run_setup
+    grep -Fq 'WebView2 Runtime (already installed)' "$tmp/boot"
+    if grep -q 'MicrosoftEdgeWebView2RuntimeInstallerX64.exe' "$CALLS"; then exit 1; fi
+    echo 'ok: full install flow with mocked Wine, verify and reuse WebView2 on reinstall'
+fi
+
+rc="$XDG_CONFIG_HOME/kwinrulesrc"
+cat > "$rc" <<'EOF'
+[General]
+count=4
+rules=alpha,cspenguin-first,cspenguin-second,omega
+[alpha]
+Description=Personal CSPenguin: notes
+[cspenguin-first]
+above=true
+Description=CSPenguin: CSP subwindows on top
+[cspenguin-second]
+Description=CSPenguin: Hide Wine ghost windows
+[omega]
+Description=Keep me
+EOF
+cp "$rc" "$tmp/old"
+WINEPREFIX="$HOME" bash uninstall.sh <<< n >/dev/null
+cmp "$rc" "$tmp/old"
+WINEPREFIX="$HOME" bash uninstall.sh <<< y >/dev/null
+cmp "$rc".cspenguin-backup.* "$tmp/old"
+[[ -f "$csp" && ! -d "$launcher" ]]
+diff -u - "$rc" <<'EOF'
+[General]
+count=2
+rules=alpha,omega
+[alpha]
+Description=Personal CSPenguin: notes
+[omega]
+Description=Keep me
+EOF
+bash uninstall.sh <<< y >/dev/null
+[[ ! -d "$WINEPREFIX" ]]
+grep -Fxq 'rules=alpha,omega' "$rc"
+echo 'ok: cancel, preserve custom prefix, remove only owned KWin groups and update their index'
