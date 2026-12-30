@@ -584,9 +584,12 @@ _try_fetch_patch() {
 # Check both installed and staged bundles without starting Wine.
 _wine_runtime_ready() {
     local dir="$1" file
-    [[ -x "$dir/bin/wine" && -x "$dir/bin/wineserver" ]] || return 1
-    for file in x86_64-unix/ntdll.so x86_64-windows/kernel32.dll; do
-        [[ -s "$dir/lib/wine/$file" || -s "$dir/lib64/wine/$file" ]] || return 1
+    for file in "$dir"/bin/{wine,wineserver,winepath}; do
+        [[ -f "$file" && -s "$file" && -x "$file" ]] || return 1
+    done
+    for file in x86_64-unix/{ntdll,winex11}.so x86_64-windows/{kernel32.dll,winepath.exe}; do
+        [[ -f "$dir/lib/wine/$file" && -s "$dir/lib/wine/$file" ]] ||
+            [[ -f "$dir/lib64/wine/$file" && -s "$dir/lib64/wine/$file" ]] || return 1
     done
 }
 
@@ -615,7 +618,7 @@ _extract_wine() {
         return
     done
     rm -rf -- "$stage"
-    die "Wine ${WINE_VERSION} archive is missing wine, wineserver, ntdll.so or kernel32.dll"
+    die "Wine ${WINE_VERSION} archive is missing a valid executable (wine, wineserver, winepath) or 64-bit component (ntdll.so, winex11.so, kernel32.dll, winepath.exe)"
 }
 
 # ============================================================
@@ -1458,9 +1461,9 @@ echo -e "          .--."
 echo -e "         |o_o |  ${TEAL}${BOLD}CSPenguin-Installer!${RESET}"
 echo -e "         |:_/ |  ${DIM}Never stop drawing.${RESET}"
 echo -e "        //   \\ \\"
-echo -e "       (|     | )  ${DIM}this script will ask for your password${RESET}"
-echo -e "      /'\_   _/\`\\  ${DIM}once or twice to install packages${RESET}"
-echo -e "      \___)=(___/  ${DIM}and set system limits.${RESET}"
+echo -e "       (|     | )  ${DIM}sudo may ask for your password${RESET}"
+echo -e "      /'\_   _/\`\\  ${DIM}to install missing packages.${RESET}"
+echo -e "      \___)=(___/"
 echo ""
 echo ""
 echo -e "  ${BOLD}Which version of Clip Studio Paint?${RESET}"

@@ -50,7 +50,9 @@ mkdir -p "$runtime/bin" "$ft"/{lib32,lib64} "$runtime/lib/wine/"x86_64-{windows,
     "$sys32/gecko/2.47.4/wine_gecko" "${csp%/*}" "$HOME/.local/bin" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME/csp-install"
 touch "$csp" "$XDG_CACHE_HOME/csp-install/unrelated.part"
 echo ELF > "$runtime/lib/wine/x86_64-unix/ntdll.so"
+echo ELF > "$runtime/lib/wine/x86_64-unix/winex11.so"
 echo MZ > "$runtime/lib/wine/x86_64-windows/kernel32.dll"
+echo MZ > "$runtime/lib/wine/x86_64-windows/winepath.exe"
 echo custom > "$WINEPREFIX/dxvk.conf"
 echo 'custom launcher wine-11.4' > "$launcher/csp-launch.sh"
 for lib in lib32 lib64; do echo kept > "$ft/$lib/libfreetype.so.6"; done
@@ -157,7 +159,7 @@ for kind in corrupt partial; do
     expected='Cannot extract'
     if [[ $kind == partial ]]; then
         tar -cf "$archive" -C "$launcher" wine-11.4/bin/wine
-        expected='missing wine, wineserver'
+        expected='wine, wineserver, winepath'
     fi
     pin_archive
     if "$tmp/install.sh" --update-wine &> "$tmp/error"; then exit 1; fi
@@ -228,7 +230,26 @@ backups=("$launcher"/csp-launch.sh.bak.*)
 [[ ${#backups[@]} == 1 ]]
 echo 'ok: update repairs patches and previews, preserves configuration and skips repeated font caching'
 
-# Keep both executables intact. A partial archive must not replace the bundle.
+# Check each executable independently, including a standalone winepath.
+expect_incomplete_wine() {
+    if ./install.sh --update -n &> "$tmp/error"; then exit 1; fi
+    grep -Fq 'run --update-wine' "$tmp/error"
+}
+for exe in "$runtime"/bin/{wine,wineserver,winepath}; do
+    cp -p "$exe" "$tmp/saved"
+    : > "$exe"
+    expect_incomplete_wine
+    mv "$tmp/saved" "$exe"
+    chmod a-x "$exe"
+    expect_incomplete_wine
+    chmod +x "$exe"
+done
+echo 'ok: update rejects empty or non-executable wine, wineserver and winepath'
+
+# Wine 11.4 ships winepath as a relative symlink to wine.
+winepath="$runtime/bin/winepath"
+mv "$winepath" "$tmp/winepath"
+ln -s wine "$winepath"
 mkdir -p "$runtime/lib64"
 mv "$runtime/lib/wine" "$runtime/lib64/"
 : > "$CALLS"
@@ -242,17 +263,25 @@ grep -Fq 'run --update-wine' "$tmp/error"
 tar -cf "$archive" -C "$launcher" wine-11.4/bin wine-11.4/lib64
 pin_archive
 if "$tmp/install.sh" --update-wine &> "$tmp/error"; then exit 1; fi
-grep -Fq 'archive is missing' "$tmp/error"
+grep -Fq '64-bit component (ntdll.so, winex11.so, kernel32.dll, winepath.exe)' "$tmp/error"
 [[ -s $ft/lib32/libfreetype.so.6 ]]
 echo ELF > "$ntdll"
 tar -cf "$archive" -C "$launcher" wine-11.4
 pin_archive
-rm "$ntdll"
-"$tmp/install.sh" --update-wine > "$tmp/update"
-grep -Fq 'repairing incomplete Wine' "$tmp/update"
-[[ -s $ntdll ]]
+for target in "$ntdll" "$winepath" "$runtime/lib64/wine/x86_64-windows/winepath.exe" "$runtime/lib64/wine/x86_64-unix/winex11.so"; do
+    case $target in
+        "$winepath") ln -sfn missing "$winepath" ;;
+        "$ntdll") rm "$ntdll" ;;
+        *) : > "$target" ;;
+    esac
+    expect_incomplete_wine
+    "$tmp/install.sh" --update-wine > "$tmp/update"
+    grep -Fq 'repairing incomplete Wine' "$tmp/update"
+    [[ -s $target && -L $winepath && $winepath -ef $runtime/bin/wine ]]
+done
+mv -T "$tmp/winepath" "$winepath"
 mv "$runtime/lib64/wine" "$runtime/lib/"
-echo 'ok: Wine repair restores missing ntdll.so from a complete lib64 archive only'
+echo 'ok: Wine repair restores ntdll.so, the winepath symlink, winepath.exe and winex11.so from a complete lib64 archive'
 
 icons="$XDG_DATA_HOME/icons/hicolor"
 entries="$XDG_DATA_HOME/applications"
