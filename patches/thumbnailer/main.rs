@@ -1,69 +1,52 @@
-use memmap2::Mmap;
 use memchr::memmem;
+use memmap2::Mmap;
 use std::env;
 use std::fs::{self, File};
-use std::io::Write;
 use std::path::Path;
 use std::process;
 
-const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+const PNG_HEADER: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
 const SQLITE_SIGNATURE: &[u8] = b"SQLite format 3\0";
-const IEND_MARKER: &[u8] = b"IEND";
 const MAX_THUMB_SIZE: u32 = 256;
+const MAX_DB_SIZE: usize = 256 * 1024 * 1024;
 
-// Validate PNG by checking for IHDR chunk at the expected position
-fn is_valid_png_header(data: &[u8]) -> bool {
-    data.len() >= 16
-        && data[8..12] == [0, 0, 0, 13]
-        && &data[12..16] == b"IHDR"
-}
+fn decode_preview(data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    use png::{ColorType, Transformations};
 
-// Find a valid (IHDR-validated) PNG in data, returns (start, end)
-fn find_valid_png(data: &[u8]) -> Option<(usize, usize)> {
-    let mut offset = 0;
-    while let Some(rel) = memmem::find(&data[offset..], PNG_SIGNATURE) {
-        let start = offset + rel;
-        if data.len() >= start + 16 && is_valid_png_header(&data[start..]) {
-            if let Some(iend_rel) = memmem::find(&data[start..], IEND_MARKER) {
-                let end = start + iend_rel + 8;
-                if end <= data.len() {
-                    return Some((start, end));
-                }
-            }
-        }
-        offset = start + 1;
+    // Let the decoder parse chunk lengths. The bytes "IEND" can also appear
+    // inside a comment or compressed image data.
+    let start = memmem::find(data, PNG_HEADER).ok_or("No PNG preview found")?;
+    let mut decoder = png::Decoder::new(&data[start..]);
+    decoder.set_transformations(Transformations::EXPAND | Transformations::STRIP_16);
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| format!("PNG header: {e}"))?;
+    let (w, h) = reader.info().size();
+    if u64::from(w) * u64::from(h) > 16 * 1024 * 1024 {
+        return Err("PNG preview exceeds 64 MiB of RGBA pixels".into());
     }
-    None
-}
-
-fn decode_png(data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
-    use zune_png::PngDecoder;
-    use zune_core::colorspace::ColorSpace;
-
-    let mut decoder = PngDecoder::new(data);
-    let pixels = decoder.decode_raw()
-        .map_err(|e| format!("PNG decode error: {:?}", e))?;
-    let (w, h) = decoder.get_dimensions()
-        .ok_or("Could not get PNG dimensions")?;
-    let colorspace = decoder.get_colorspace()
-        .ok_or("Could not get PNG colorspace")?;
+    let mut pixels = vec![0; reader.output_buffer_size()];
+    let frame = reader
+        .next_frame(&mut pixels)
+        .map_err(|e| format!("PNG decode: {e}"))?;
+    pixels.truncate(frame.buffer_size());
 
     // normalize to RGBA
-    let rgba = match colorspace {
-        ColorSpace::RGBA => pixels,
-        ColorSpace::RGB => pixels.chunks_exact(3)
+    let rgba = match frame.color_type {
+        ColorType::Rgba => pixels,
+        ColorType::Rgb => pixels
+            .chunks_exact(3)
             .flat_map(|p| [p[0], p[1], p[2], 255])
             .collect(),
-        ColorSpace::Luma => pixels.iter()
-            .flat_map(|&v| [v, v, v, 255])
-            .collect(),
-        ColorSpace::LumaA => pixels.chunks_exact(2)
+        ColorType::Grayscale => pixels.iter().flat_map(|&v| [v, v, v, 255]).collect(),
+        ColorType::GrayscaleAlpha => pixels
+            .chunks_exact(2)
             .flat_map(|p| [p[0], p[0], p[0], p[1]])
             .collect(),
-        _ => return Err(format!("Unsupported colorspace: {:?}", colorspace)),
+        ColorType::Indexed => return Err("PNG palette was not expanded".into()),
     };
 
-    Ok((w as u32, h as u32, rgba))
+    Ok((frame.width, frame.height, rgba))
 }
 
 fn resize_nearest(src: &[u8], src_w: u32, src_h: u32) -> (u32, u32, Vec<u8>) {
@@ -92,71 +75,71 @@ fn encode_png(w: u32, h: u32, rgba: &[u8], output_path: &str) -> Result<(), Stri
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create output directory: {}", e))?;
     }
-    let mut out = File::create(output_path)
-        .map_err(|e| format!("Failed to create output file: {}", e))?;
+    let mut out =
+        File::create(output_path).map_err(|e| format!("Failed to create output file: {}", e))?;
     let mut encoder = png::Encoder::new(&mut out, w, h);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
     encoder.set_compression(png::Compression::Fast);
-    let mut writer = encoder.write_header()
+    let mut writer = encoder
+        .write_header()
         .map_err(|e| format!("PNG header error: {}", e))?;
-    writer.write_image_data(rgba)
+    writer
+        .write_image_data(rgba)
+        .and_then(|_| writer.finish())
         .map_err(|e| format!("PNG write error: {}", e))
 }
 
-fn process_png(data: &[u8], output_path: &str) -> Result<(), String> {
-    let (w, h, pixels) = decode_png(data)?;
+// Other CLIP chunks can follow the database. Use the page count only when
+// SQLite's change counter and version-valid-for number agree (file format §1.3.7).
+fn database_region(data: &[u8]) -> &[u8] {
+    if data.len() < 100 || data[24..28] != data[92..96] {
+        return data;
+    }
+    let page_size = match u16::from_be_bytes([data[16], data[17]]) {
+        1 => 65536,
+        size if size >= 512 && size.is_power_of_two() => usize::from(size),
+        _ => return data,
+    };
+    let pages = u32::from_be_bytes(data[28..32].try_into().unwrap()) as usize;
+    if pages > 0 && pages <= data.len() / page_size {
+        &data[..pages * page_size]
+    } else {
+        data
+    }
+}
+
+// SQLite may split a single preview across non-contiguous pages. Reassemble
+// that row in memory without copying the document to a temporary database.
+fn read_canvas_preview(sqlite: &[u8]) -> Result<Vec<u8>, String> {
+    let mut conn = rusqlite::Connection::open_in_memory()
+        .map_err(|e| format!("Failed to open SQLite: {e}"))?;
+    conn.deserialize_read_exact("main", sqlite, sqlite.len().min(MAX_DB_SIZE), true)
+        .map_err(|e| format!("Failed to load SQLite: {e}"))?;
+    conn.query_row("SELECT ImageData FROM CanvasPreview LIMIT 1", [], |row| {
+        row.get(0)
+    })
+    .map_err(|e| format!("Failed to query CanvasPreview: {e}"))
+}
+
+fn extract_thumbnail(input_path: &str, output_path: &str) -> Result<(), String> {
+    let file = File::open(input_path).map_err(|e| format!("Failed to open input file: {}", e))?;
+    let mmap = unsafe { Mmap::map(&file) }.map_err(|e| format!("Failed to mmap file: {}", e))?;
+
+    let sqlite_offset =
+        memmem::find(&mmap, SQLITE_SIGNATURE).ok_or("No SQLite header found in clip file")?;
+
+    let sqlite = database_region(&mmap[sqlite_offset..]);
+    let (w, h, pixels) = match decode_preview(sqlite) {
+        Ok(image) => image,
+        Err(_) => decode_preview(&read_canvas_preview(sqlite)?)?,
+    };
     if w <= MAX_THUMB_SIZE && h <= MAX_THUMB_SIZE {
-        // already small enough, re-encode as-is
         encode_png(w, h, &pixels, output_path)
     } else {
         let (rw, rh, resized) = resize_nearest(&pixels, w, h);
         encode_png(rw, rh, &resized, output_path)
     }
-}
-
-fn extract_thumbnail(input_path: &str, output_path: &str) -> Result<(), String> {
-    use rusqlite::Connection;
-
-    let file = File::open(input_path)
-        .map_err(|e| format!("Failed to open input file: {}", e))?;
-    let mmap = unsafe { Mmap::map(&file) }
-        .map_err(|e| format!("Failed to mmap file: {}", e))?;
-
-    let sqlite_offset = memmem::find(&mmap, SQLITE_SIGNATURE)
-        .ok_or("No SQLite header found in clip file")?;
-
-    // fast path: scan the sqlite region for an embedded preview PNG
-    let search_end = mmap.len();
-    if let Some((rel_start, rel_end)) = find_valid_png(&mmap[sqlite_offset..search_end]) {
-        let bytes = &mmap[sqlite_offset + rel_start..sqlite_offset + rel_end];
-        if process_png(bytes, output_path).is_ok() {
-            return Ok(());
-        }
-    }
-
-
-    let tmp_db = format!("/tmp/clip-thumbnailer-{}.db", std::process::id());
-    let sqlite_data = &mmap[sqlite_offset..];
-    let write_size = sqlite_data.len().min(256 * 1024 * 1024);
-    {
-        let mut tmp_file = File::create(&tmp_db)
-            .map_err(|e| format!("Failed to create temp DB: {}", e))?;
-        tmp_file.write_all(&sqlite_data[..write_size])
-            .map_err(|e| format!("Failed to write temp DB: {}", e))?;
-    }
-
-    let conn = Connection::open(&tmp_db)
-        .map_err(|e| format!("Failed to open SQLite: {}", e))?;
-    let blob: Vec<u8> = conn
-        .query_row("SELECT ImageData FROM CanvasPreview LIMIT 1", [], |row| row.get(0))
-        .map_err(|e| format!("Failed to query CanvasPreview: {}", e))?;
-    drop(conn);
-    let _ = fs::remove_file(&tmp_db);
-
-    let (start, end) = find_valid_png(&blob)
-        .ok_or("No valid PNG found in CanvasPreview blob")?;
-    process_png(&blob[start..end], output_path)
 }
 
 fn main() {
