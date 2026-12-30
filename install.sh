@@ -3,6 +3,7 @@ set -Eeuo pipefail
 
 VERBOSE=0
 SKIP_WINETRICKS=0
+FILE_MAGIC=0
 DRY_RUN=0
 UPDATE_WINE=0
 UPDATE_ONLY=0
@@ -11,17 +12,23 @@ for arg in "$@"; do
     case "$arg" in
         --verbose|-v) VERBOSE=1 ;;
         --skip-winetricks|-s) SKIP_WINETRICKS=1 ;;
+        --file-magic) FILE_MAGIC=1 ;;
         --dry-run|-n) DRY_RUN=1 ;;
         --update-wine|-w) UPDATE_WINE=1 ;;
         --update|-u) UPDATE_ONLY=1 ;;
         --help|-h)
-            echo 'Usage: install.sh [--update | --update-wine] [--dry-run] [--verbose] [--skip-winetricks]'
+            echo 'Usage: install.sh [--update | --update-wine] [--dry-run] [--verbose] [--skip-winetricks] [--file-magic]'
+            echo '  --file-magic  Register .clip with file(1) via ~/.magic if unused (install or --update).'
             exit 0 ;;
         *) echo "Unknown option: $arg (see --help)" >&2; exit 2 ;;
     esac
 done
 if (( UPDATE_WINE && UPDATE_ONLY )); then
     echo 'Choose either --update or --update-wine.' >&2
+    exit 2
+fi
+if (( UPDATE_WINE && FILE_MAGIC )); then
+    echo 'Use --file-magic with --update or a full install.' >&2
     exit 2
 fi
 
@@ -148,7 +155,9 @@ run() {
     return "$_rc"
 }
 
-GH_RAW="https://raw.githubusercontent.com/$REPO/main"
+# Standalone installs must use the same patch set as this checkout.
+ASSET_REV=c2aeaabec75bfd7d05e0b07699ff6224ba71c3d3
+GH_RAW="https://raw.githubusercontent.com/$REPO/$ASSET_REV"
 
 fetch_asset() {
     local rel="$1" dest="$2"
@@ -1522,6 +1531,36 @@ fi # end UPDATE_ONLY skip
 
 # [6/7] desktop integration
 
+# Generic xdg-open treats quotes as part of the executable name. Leave simple
+# paths unquoted; desktop environments need quoting for spaces and special characters.
+_desktop_exec() {
+    if [[ $1 =~ ^[[:alnum:]_./+-]+$ ]]; then
+        printf '%s' "$1"
+    else
+        printf '"%s"' "${1//%/%%}"
+    fi
+}
+
+# Generic xdg-mime can fall back to file(1), which ignores shared-mime-info.
+_install_file_magic() {
+    local rule="$LAUNCHER_DIR/clip.magic" link="$HOME/.magic"
+    if [[ -e "$link.mgc" || -L "$link.mgc" || -e "$link" && ! -L "$link" ]] ||
+       [[ -L "$link" && $(readlink "$link") != "$rule" ]]; then
+        warn "existing ~/.magic or ~/.magic.mgc left untouched"
+        return 0
+    fi
+    cat > "$rule" << 'MAGIC'
+0 string CSFCHUNK Clip Studio Paint
+!:mime application/x-clip
+MAGIC
+    if [[ ! -L "$link" ]]; then ln -sT -- "$rule" "$link"; fi
+    if [[ $(printf 'CSFCHUNK\0\0' | file -b --mime-type - 2>/dev/null) == application/x-clip ]]; then
+        ok ".clip detection via file(1)"
+    else
+        warn "file(1) did not pick up ~/.magic"
+    fi
+}
+
 step "desktop integration"
 info "creating app shortcuts and file previews."
 
@@ -1532,6 +1571,7 @@ if [[ $DRY_RUN -eq 1 ]]; then
         ok "KDE window rules (dry run)"
     fi
     ok ".clip thumbnails + MIME type (dry run)"
+    if (( FILE_MAGIC )); then ok "$HOME/.magic for file(1) if unused (dry run)"; fi
 else
 
 # --- APP ICONS ---
@@ -1572,7 +1612,7 @@ mkdir -p "$HOME/.local/share/applications"
 cat > "$DESKTOP_FILE" << EOF
 [Desktop Entry]
 Name=Clip Studio Paint
-Exec="$LAUNCH_SCRIPT" %f
+Exec=$(_desktop_exec "$LAUNCH_SCRIPT") %f
 Terminal=false
 Type=Application
 Categories=Graphics;
@@ -1584,7 +1624,7 @@ EOF
 cat > "$DESKTOP_STUDIO" << EOF
 [Desktop Entry]
 Name=CLIP STUDIO
-Exec="$LAUNCHER_STUDIO"
+Exec=$(_desktop_exec "$LAUNCHER_STUDIO")
 Terminal=false
 Type=Application
 Categories=Graphics;
@@ -1697,7 +1737,16 @@ gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" 2>/dev/null || tr
 
 THUMBNAILER_SRC="$SCRIPT_DIR/patches/thumbnailer/clip-thumbnailer"
 THUMBNAILER_BIN="$HOME/.local/bin/clip-thumbnailer"
-ensure_asset "patches/thumbnailer/clip-thumbnailer" "$THUMBNAILER_SRC"
+if [[ "$SCRIPT_DIR" == "$DOWNLOAD_DIR" || ! -s "$THUMBNAILER_SRC" ]]; then
+    # Avoid silently reusing the old, unversioned helper cached by curl installs.
+    THUMBNAILER_SRC="$DOWNLOAD_DIR/patches/thumbnailer/clip-thumbnailer-$ASSET_REV"
+    ensure_asset "patches/thumbnailer/clip-thumbnailer" "$THUMBNAILER_SRC"
+    _thumb_sha=bca4a1c02228ec6452d9c21265c2d1fa0d21e7079ce0e4dadd66abc7addcd521
+    if ! printf '%s  %s\n' "$_thumb_sha" "$THUMBNAILER_SRC" | sha256sum --check --status; then
+        rm -f -- "$THUMBNAILER_SRC"
+        die "thumbnailer checksum mismatch; retry the download"
+    fi
+fi
 
 mkdir -p "$HOME/.local/bin"
 if [[ ! -x "$THUMBNAILER_BIN" ]] || ! cmp -s "$THUMBNAILER_SRC" "$THUMBNAILER_BIN"; then
@@ -1733,6 +1782,7 @@ MimeType=application/x-clip;
 THUMBEOF
 fi
 ok ".clip thumbnails + MIME type"
+if (( FILE_MAGIC )); then _install_file_magic; fi
 
 fi
 

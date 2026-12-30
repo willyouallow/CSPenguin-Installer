@@ -10,7 +10,7 @@ export XDG_CONFIG_HOME="$HOME/.config" XDG_CACHE_HOME="$HOME/.cache" XDG_DATA_HO
 export XDG_CURRENT_DESKTOP=niri DISPLAY=:123 WINEPREFIX="$HOME/.wine-csp"
 export DBUS_SESSION_BUS_ADDRESS=unix:path="$tmp/no-bus" XDG_RUNTIME_DIR="$tmp/run"
 export CALLS="$tmp/calls"
-unset WAYLAND_DISPLAY
+unset WAYLAND_DISPLAY MAGIC
 mkdir -p "$tmp/bin" "$HOME" "$XDG_RUNTIME_DIR"
 cd "$root"
 for cmd in sudo curl wget systemctl qdbus dbus-send kbuildsycoca5 kbuildsycoca6 \
@@ -31,6 +31,7 @@ grep -q 'dry run complete' "$tmp/plan"
 [[ ! -e "$CALLS" && -z $(ls -A "$HOME") ]]
 if ./install.sh --dry-rnu &>/dev/null; then exit 1; fi
 if ./install.sh --update --update-wine &>/dev/null; then exit 1; fi
+if ./install.sh --file-magic --update-wine &>/dev/null; then exit 1; fi
 if ./install.sh --dry-run --update &>/dev/null; then exit 1; fi
 echo 'ok: fresh dry run, invalid flags and missing installation'
 
@@ -110,6 +111,24 @@ if grep -Eq '^(fc-cache|sudo|wineserver) ' "$CALLS"; then exit 1; fi
 backups=("$launcher"/csp-launch.sh.bak.*)
 [[ ${#backups[@]} == 1 ]]
 echo 'ok: update repairs patches and previews, preserves configuration and skips repeated font caching'
+
+# Standalone (curl | bash) updates must not reinstall a cached older helper.
+cache="$XDG_CACHE_HOME/csp-install"
+mkdir -p "$cache/patches/thumbnailer"
+cp -R patches/{dcomp,fonts,x86_64-*-wine11.4} "$cache/patches/"
+rev=$(sed -n 's/^ASSET_REV=//p' install.sh)
+helper="$cache/patches/thumbnailer/clip-thumbnailer"
+echo outdated > "$helper"
+echo corrupt > "$helper-$rev"
+if bash -s -- -u < install.sh > "$tmp/error"; then exit 1; fi
+grep -Fq 'thumbnailer checksum mismatch' "$tmp/error"
+[[ ! -f "$helper-$rev" ]]
+cmp patches/thumbnailer/clip-thumbnailer "$HOME/.local/bin/clip-thumbnailer"
+cp patches/thumbnailer/clip-thumbnailer "$helper-$rev"
+echo outdated > "$HOME/.local/bin/clip-thumbnailer"
+bash -s -- -u < install.sh > "$tmp/update"
+cmp patches/thumbnailer/clip-thumbnailer "$HOME/.local/bin/clip-thumbnailer"
+echo 'ok: standalone update rejects corrupt downloads and replaces the old thumbnailer'
 
 bash -n "$launcher/csp-launch.sh"
 bash -n "$launcher/clipstudio-launch.sh"
@@ -215,7 +234,6 @@ PY
     run_setup
     grep -Fq 'MicrosoftEdgeWebView2RuntimeInstallerX64.exe /silent /install' "$CALLS"
     grep -Fq 'all done!' "$tmp/boot"
-    cache="$XDG_CACHE_HOME/csp-install"
     rm "$cache/MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
     run_setup "$cache/CSP_512w_setup.exe"
     grep -Fq 'WebView2 Runtime (already installed)' "$tmp/boot"
@@ -238,6 +256,22 @@ PY
     echo 'ok: different local installers and URLs with identical basenames stay separate'
 fi
 
+[[ ! -e "$HOME/.magic" ]]
+./install.sh -u --file-magic -n > "$tmp/plan"
+[[ ! -e "$HOME/.magic" ]]
+echo personal > "$HOME/.magic"
+./install.sh -u --file-magic > "$tmp/update"
+[[ $(<"$HOME/.magic") == personal ]]
+mv "$HOME/.magic" "$tmp/my-magic"
+ln -s "$tmp/my-magic" "$HOME/.magic"
+./install.sh -u --file-magic > "$tmp/update"
+[[ $(readlink "$HOME/.magic") == "$tmp/my-magic" ]]
+rm "$HOME/.magic"
+./install.sh -u --file-magic > "$tmp/update"
+[[ $(readlink "$HOME/.magic") == "$launcher/clip.magic" ]]
+grep -Fxq '!:mime application/x-clip' "$HOME/.magic"
+echo 'ok: file(1) integration is opt-in and preserves existing rules and symlinks'
+
 rc="$XDG_CONFIG_HOME/kwinrulesrc"
 cat > "$rc" <<'EOF'
 [General]
@@ -258,7 +292,7 @@ WINEPREFIX="$HOME" bash uninstall.sh <<< n >/dev/null
 cmp "$rc" "$tmp/old"
 WINEPREFIX="$HOME" bash uninstall.sh <<< y >/dev/null
 cmp "$rc".cspenguin-backup.* "$tmp/old"
-[[ -f "$csp" && ! -d "$launcher" ]]
+[[ -f "$csp" && ! -d "$launcher" && ! -L "$HOME/.magic" ]]
 diff -u - "$rc" <<'EOF'
 [General]
 count=2
@@ -268,7 +302,9 @@ Description=Personal CSPenguin: notes
 [omega]
 Description=Keep me
 EOF
+ln -s "$tmp/my-magic" "$HOME/.magic"
 bash uninstall.sh <<< y >/dev/null
+[[ $(<"$HOME/.magic") == personal ]]
 [[ ! -d "$WINEPREFIX" ]]
 grep -Fxq 'rules=alpha,omega' "$rc"
 echo 'ok: cancel, preserve custom prefix, remove only owned KWin groups and update their index'

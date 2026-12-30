@@ -26,18 +26,20 @@ Close Clip Studio and Paint before changing an existing installation. Back up yo
 One-liner via curl:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/willyouallow/CSPenguin-Installer/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/willyouallow/CSPenguin-Installer/fix/installer-and-launcher/install.sh | bash
 ```
 
 Or clone the repo via:
 
 ```bash
-git clone https://github.com/willyouallow/CSPenguin-Installer.git
+git clone --branch fix/installer-and-launcher https://github.com/willyouallow/CSPenguin-Installer.git
 cd CSPenguin-Installer
 ./install.sh
 ```
 
 Select a CSP version or supply your own installer by URL or local path. The script downloads the required files, sets up a Wine prefix, applies patches and creates desktop entries. Complete the graphical CSP setup when it opens. Keep an internet connection available: Winetricks queries GitHub for the latest DXVK and VKD3D versions even when older archives are cached.
+
+Local installers run directly from the selected path. Downloads from custom URLs are cached separately, even when the filenames match. Reinstalling preserves your existing `dxvk.conf` and checks WebView2 before downloading it again.
 
 `./install.sh --dry-run` previews a fresh install with the default version without prompts or writes. Add `--update` or `--update-wine` to preview that operation on an existing installation. Dry runs skip downloads, the GStreamer plugin scan and service changes.
 
@@ -52,10 +54,14 @@ To refresh your existing installation (reapplies config, patches, and fonts with
 Or via curl:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/willyouallow/CSPenguin-Installer/main/install.sh | bash -s -- --update
+curl -fsSL https://raw.githubusercontent.com/willyouallow/CSPenguin-Installer/fix/installer-and-launcher/install.sh | bash -s -- --update
 ```
 
 This requires Wine and CSP to already be installed. The update preserves an existing `dxvk.conf` and the current pre-warm opt-in. It repairs missing `.clip` preview registration and restores matching runtime patches. Changed launchers are backed up as `~/.local/share/cspenguin/*.sh.bak.*`. Reapply any custom launcher edits you still need.
+
+### Opening .clip files with xdg-open
+
+Some desktops, including Niri, use `file` for MIME detection when `mimetype` is missing. If `xdg-mime query filetype drawing.clip` returns `application/octet-stream` while your file manager recognises the drawing, run `./install.sh --update --file-magic`. This optional flag links `~/.magic` to a rule for the `CSFCHUNK` header. It leaves existing user rules alone. The uninstaller removes only the link to CSPenguin's rule.
 
 ## Updating Wine
 
@@ -70,7 +76,7 @@ _Note: this installs the exact Wine version tested together with its matching pa
 or
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/willyouallow/CSPenguin-Installer/main/install.sh | bash -s -- --update-wine
+curl -fsSL https://raw.githubusercontent.com/willyouallow/CSPenguin-Installer/fix/installer-and-launcher/install.sh | bash -s -- --update-wine
 ```
 
 
@@ -129,12 +135,19 @@ Before opening an issue, please search the existing issues and run debug.sh. Inc
 
 Run `bash tests/regression.sh` from the checkout. The offline tests use a temporary home and stand-ins for Wine, system services, downloads and X11. Python 3 enables the interactive installation tests via a pseudo-terminal. Testing CSP itself requires a separate installation.
 
+Run `python3 tests/thumbnailer.py` to test the bundled Linux x86-64 thumbnailer with generated SQLite and PNG fixtures. To test a local build:
+
+```bash
+cargo build --locked --release --manifest-path patches/thumbnailer/Cargo.toml
+THUMBNAILER=patches/thumbnailer/target/release/clip-thumbnailer python3 tests/thumbnailer.py
+```
+
 ## Uninstall
 
 The uninstaller removes the default `~/.wine-csp` prefix, including settings and materials stored inside it. It keeps custom or symlinked prefixes. If you set `WINEPREFIX` during installation, supply the same value when uninstalling. The uninstaller backs up `kwinrulesrc` before removing CSPenguin rules.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/willyouallow/CSPenguin-Installer/main/uninstall.sh | bash
+curl -fsSL https://raw.githubusercontent.com/willyouallow/CSPenguin-Installer/fix/installer-and-launcher/uninstall.sh | bash
 ```
 
 Or if you cloned the repo:

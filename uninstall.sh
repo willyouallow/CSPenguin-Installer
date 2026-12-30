@@ -15,6 +15,10 @@ THUMBNAILER_BIN="$HOME/.local/bin/clip-thumbnailer"
 THUMBNAILER_ENTRY="$HOME/.local/share/thumbnailers/clip.thumbnailer"
 MIME_FILE="$HOME/.local/share/mime/packages/clip.xml"
 
+owns_magic_link() {
+    [[ -L "$HOME/.magic" && $(readlink "$HOME/.magic") == "$LAUNCHER_DIR/clip.magic" ]]
+}
+
 ok()    { echo "  + $1"; }
 warn()  { echo "  ! $1"; }
 
@@ -43,6 +47,7 @@ echo "  - Launcher + bundled Wine: $LAUNCHER_DIR"
 echo "  - Desktop entries"
 echo "  - Thumbnailer: $THUMBNAILER_BIN"
 echo "  - MIME type, thumbnailer entry"
+if owns_magic_link; then echo "  - CSPenguin ~/.magic link"; fi
 echo "  - Wineserver service, esync config"
 echo "  - KDE window rules (if any)"
 echo ""
@@ -81,6 +86,7 @@ rm -f "$HOME/Desktop/CLIP STUDIO.desktop" 2>/dev/null
 rm -rf "$HOME/.local/share/applications/wine/Programs/CLIP STUDIO" 2>/dev/null
 
 # launcher dir (includes bundled wine, dcomp.dll, launch scripts)
+if owns_magic_link; then rm -- "$HOME/.magic"; fi
 remove_dir "$LAUNCHER_DIR" "launcher + bundled wine"
 
 # download cache
