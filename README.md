@@ -59,6 +59,10 @@ Select a CSP version or supply your own installer by URL or local path. The scri
 
 Local installers run directly from the selected path. Downloads from custom URLs are cached separately, even when the filenames match. Reinstalling preserves your existing `dxvk.conf` and checks WebView2 before downloading it again.
 
+The 5.0.4 and 5.1.2 presets set the **CLIP STUDIO manager** to Windows 10. Paint keeps its Windows 8.1 profile and WebView2 keeps Windows 7. Older presets and custom installers retain the previous Windows 8.1 manager setting. Neither update mode writes these profiles. On existing installations, use **Configure Wine for Paint → Applications**, select `CLIPStudio.exe` and change its Windows version separately.
+
+Run `bash debug.sh --compat` to print the saved Wine profiles and check the Linux desktop handlers for `https:`, `clipstudio:` and `clipstudiopaint:`. It opens no links and makes no changes. A Linux browser uses its own platform information. If a page asks to open the app, a Wine registration alone may be insufficient. This check cannot establish sign-in or [trial eligibility](https://support.clip-studio.com/en-us/faq/articles/20200135).
+
 `./install.sh --dry-run` previews a fresh install with the default version without prompts or writes. Add `--update` or `--update-wine` to preview that operation on an existing installation. Dry runs skip downloads, the GStreamer plugin scan and service changes.
 
 ## Updating
@@ -151,6 +155,8 @@ CSP_FONT_CACHE=0 ~/.local/share/cspenguin/clipstudio-launch.sh
 ```
 
 If Home stays gray after you close a notification, open **Projects**, then return to **Home**. This restored the offline page in our NVIDIA test. For a dimmed window that ignores clicks, see [Windows and menus](#windows-and-menus).
+
+DirectComposition logging is off by default. For troubleshooting, start the manager or Paint with `CSP_DCOMP_LOG=1` and exit normally to flush the log to `C:\dcomp-csp.log` in the prefix. Existing logs are left in place.
 
 The optional `--paint-ui` patch below applies only to Paint. CLIP STUDIO does not need it.
 

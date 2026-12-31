@@ -41,6 +41,42 @@ if ./install.sh --file-magic --update-wine &>/dev/null; then exit 1; fi
 if ./install.sh --dry-run --update &>/dev/null; then exit 1; fi
 echo 'ok: fresh dry run, invalid flags and missing installation'
 
+(
+    prefix="$tmp/compat test"
+    mkdir -p "$prefix"
+    cat > "$prefix/user.reg" <<'EOF'
+[Software\\Wine] 123
+"Version"="win10"
+[Software\\Wine\\AppDefaults\\clipstudio.EXE] 124
+"VERSION"="win81"
+[Software\\Wine\\AppDefaults\\msedgewebview2.exe] 125
+"Version"="win7"
+[Software\\Other] 126
+"Version"="never-print-this"
+EOF
+    cat > "$tmp/bin/xdg-mime" <<'EOF'
+#!/bin/bash
+echo "$*" >> "$HOME/handlers"
+case $3 in
+    x-scheme-handler/https) echo browser.desktop ;;
+    x-scheme-handler/clipstudio) echo studio.desktop ;;
+    *) exit 1 ;;
+esac
+EOF
+    chmod +x "$tmp/bin/xdg-mime"
+    cp "$prefix/user.reg" "$tmp/before.reg"
+    WINEPREFIX="$prefix" bash debug.sh --compat > "$tmp/compat"
+    cmp "$prefix/user.reg" "$tmp/before.reg"
+    [[ ! -e $CALLS && $(wc -l < "$HOME/handlers") == 3 ]]
+    [[ $(grep -c '^query default x-scheme-handler/' "$HOME/handlers") == 3 ]]
+    for item in 'Saved Wine default: win10' 'CLIPStudio.exe: win81' 'CLIPStudioPaint.exe: inherits default' \
+        'msedgewebview2.exe: win7' 'https: Linux handler browser.desktop' 'clipstudio: Linux handler studio.desktop' \
+        'clipstudiopaint: no default Linux handler detected'; do grep -Fq "$item" "$tmp/compat"; done
+    if grep -q 'never-print' "$tmp/compat"; then exit 1; fi
+    rm "$tmp/bin/xdg-mime" "$HOME/handlers"
+)
+echo 'ok: compatibility diagnostic reads only saved profiles and desktop handler names'
+
 launcher="$XDG_DATA_HOME/cspenguin"
 runtime="$launcher/wine-11.4"
 sys32="$WINEPREFIX/drive_c/windows/system32"
@@ -302,7 +338,9 @@ for target in "$ntdll" "$winepath" "$runtime/lib64/wine/x86_64-windows/winepath.
         *) : > "$target" ;;
     esac
     expect_incomplete_wine
+    : > "$HOME/import.reg"
     "$tmp/install.sh" --update-wine > "$tmp/update"
+    if grep -Eq '^"Version"=|AppDefaults' "$HOME/import.reg"; then exit 1; fi
     grep -Fq 'repairing incomplete Wine' "$tmp/update"
     [[ -s $target && -L $winepath && $winepath -ef $runtime/bin/wine ]]
 done
@@ -563,7 +601,7 @@ if command -v python3 >/dev/null; then
     for tool in cabextract unzstd gst-inspect-1.0; do
         ln -sf /usr/bin/true "$tmp/bin/$tool"
     done
-    for exe in CSP_512w_setup.exe MicrosoftEdgeWebView2RuntimeInstallerX64.exe; do
+    for exe in CSP_512w_setup.exe CSP_504w_setup.exe CSP_410w_setup.exe MicrosoftEdgeWebView2RuntimeInstallerX64.exe; do
         echo cached > "$XDG_CACHE_HOME/csp-install/$exe"
     done
     cat > "$runtime/bin/wine" <<'EOF'
@@ -588,7 +626,7 @@ import os, pty, sys
 pid, fd = pty.fork()
 if not pid:
     os.execl('./install.sh', './install.sh', '--skip-winetricks', *sys.argv[2:])
-choice = b'10\n' + os.fsencode(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1] else b'1'
+choice = b'10\n' + os.fsencode(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1] else os.fsencode(os.environ.get('TEST_PRESET', '1'))
 os.write(fd, b'3\n' + choice + b'\n\nn\n')
 while True:
     try:
@@ -624,19 +662,33 @@ PY
     grep -Fq 'Wine 11.4 extracted' "$tmp/boot"
     [[ $(grep -c '^REGEDIT4$' "$HOME/full.reg") == 2 ]]
     grep -Fxq '"concrt140"="native,builtin"' "$HOME/full.reg"
-    grep -Fxq '"Version"="win10"' "$HOME/full.reg"
-    grep -Fxq '"Version"="win7"' "$HOME/full.reg"
-    [[ $(grep -c '^"Version"="win81"$' "$HOME/full.reg") == 2 ]]
+    grep -FxA1 '[HKEY_CURRENT_USER\Software\Wine]' "$HOME/full.reg" | grep -Fxq '"Version"="win10"'
+    check_profiles() {
+        local pair
+        for pair in "CLIPStudio.exe:$1" CLIPStudioPaint.exe:win81 msedgewebview2.exe:win7; do
+            grep -FxA1 "[HKEY_CURRENT_USER\\Software\\Wine\\AppDefaults\\${pair%:*}]" "$HOME/full.reg" |
+                grep -Fxq "\"Version\"=\"${pair#*:}\""
+        done
+        : > "$HOME/full.reg"
+    }
+    check_profiles win10
     [[ ! -e "$HOME/.config/systemd/user.conf.d/cspenguin-limits.conf" ]]
     if grep -q 'limits.d/cspenguin.conf' "$CALLS"; then exit 1; fi
     grep -Fq 'MicrosoftEdgeWebView2RuntimeInstallerX64.exe /silent /install' "$CALLS"
     grep -Fq 'all done!' "$tmp/boot"
     rm "$cache/MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
     run_setup "$cache/CSP_512w_setup.exe"
+    check_profiles win81
     grep -Fq 'WebView2 Runtime (already installed)' "$tmp/boot"
     if grep -q 'MicrosoftEdgeWebView2RuntimeInstallerX64.exe' "$CALLS"; then exit 1; fi
     [[ $(<"$WINEPREFIX/dxvk.conf") == custom && $(<"$personal") == custom ]]
     echo 'ok: reinstall from cache reuses WebView2, preserves DXVK and personal shortcuts'
+
+    TEST_PRESET=2 run_setup
+    check_profiles win10
+    TEST_PRESET=3 run_setup
+    check_profiles win81
+    echo 'ok: only the Studio 5 presets change the manager to win10; Paint and WebView2 keep their profiles'
 
     echo different > "$HOME/CSP_512w_setup.exe"
     run_setup "$HOME/CSP_512w_setup.exe"

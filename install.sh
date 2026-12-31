@@ -167,12 +167,12 @@ run() {
 }
 
 # Standalone installs must use the same patch set as this checkout.
-ASSET_REV=1d171b2a0d77b8ec1d3b1a45153e446a19ea6cd6
+ASSET_REV=0857bfb1e0715fd8a09dd335a312847ecf36bb4d
 GH_RAW="https://raw.githubusercontent.com/$REPO/$ASSET_REV"
 
 # SHA-256 of the blobs at ASSET_REV. --update can also repair Wine 10.20.
 declare -A ASSET_SHA256=(
-    [patches/dcomp/dcomp.dll]=212ea7837c9233f924810a3902563390a6282cc5bf11bf7dc0fac1d49a0cea05
+    [patches/dcomp/dcomp.dll]=fb9cf150fd3a8548c2773d6524fecd7287a8a4793d8b021ac8a364d46fcdd653
     [patches/dcomp/libwinpthread-1.dll]=6d1cc25ce73fbc57c14abab949d4a76c6994335d7287caa2790488bef922d676
     [patches/fonts/wqy-microhei.ttc]=e4bca8df123ce01b104780f576ea1a58b9a5ff1662a91124b6d3180cb6c88212
     [patches/paint-ui/wineserver]=25aaaa598108edc2db0041c51a4327e22281d1586d8c75bdca57731fe4eac6f1
@@ -1947,7 +1947,11 @@ else
 
     ok "Clip Studio Paint"
 
-    run "$WINE_BIN" regedit /S - <<'REGEOF' || die "could not apply application compatibility settings"
+    # Studio 5 targets Windows 10. Keep Paint and WebView2 on the separate
+    # profiles they need on Wine 11.4. Custom installers have no known version.
+    _studio_profile=win81
+    case $CSP_VERSION in 504|512) _studio_profile=win10 ;; esac
+    run "$WINE_BIN" regedit /S - <<REGEOF || die "could not apply application compatibility settings"
 REGEDIT4
 
 [HKEY_CURRENT_USER\Software\Wine\AppDefaults\msedgewebview2.exe]
@@ -1957,8 +1961,9 @@ REGEDIT4
 "Version"="win81"
 
 [HKEY_CURRENT_USER\Software\Wine\AppDefaults\CLIPStudio.exe]
-"Version"="win81"
+"Version"="$_studio_profile"
 REGEOF
+    ok "Wine profiles: CLIP STUDIO $_studio_profile, Paint win81, WebView2 win7"
 fi
 
 fi # end UPDATE_ONLY skip

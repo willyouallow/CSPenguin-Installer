@@ -33,6 +33,10 @@ Unless marked as hardware tests, the measurements below used llvmpipe. The insta
 
 ### CLIP STUDIO manager startup
 
+**Windows profiles:** In a copy of 5.0.4, Wine reported Windows 10 (10.0.19045) to the manager with `CLIPStudio.exe` set to `win10`. We kept Paint on `win81` and WebView2 on `win7`. Changing WebView2 to `win10` left Home gray in our test. The 5.1.2 preset uses the same settings; only its installer was tested. A browser running on Linux uses its own platform information.
+
+**DirectComposition:** The [lifetime test](../tests/dcomp-lifetime.cpp) reproduced an extra target reference with the previous DLL. The new DLL released both visual trees and their D3D11 textures when the last owner let go. It also passed the 233-family font test. In an offline Intel run on 5.0.4, all 13 snapshots of the manager, including Home, Projects, Materials and the sync notice, matched the previous DLL pixel for pixel. The old DLL wrote six lines (505 bytes) to a fresh debug log; the new one created no log by default. This checks resource ownership and output. We did not measure a reduction in the manager’s working set.
+
 We tested **CLIP STUDIO 5.0.4** (`CLIPStudio.exe`, the Projects and Manage Materials manager). A Wine trace showed DirectWrite releasing its last reference to the system font collection 16 times before the first window appeared. With the [font cache](../README.md#clip-studio-startup), we saw one such release by the time the sync notice appeared. The [font test](../tests/font-collection.cpp) found the same localized names and face counts for all 233 families with caching off and on.
 
 Each timed run started the manager from its shortcut script in a fresh, offline copy of the installation. We used Fedora 44, a Core i7-7700HQ in power saver mode, Wine 11.4, DXVK 3.1.1 and a 1600 × 1000 Wine desktop inside Niri/Xwayland. Both settings used the same DLL and dialog helper. Times are medians from launcher invocation, comparing `CSP_FONT_CACHE=0` with the default. CPU frequency varied.

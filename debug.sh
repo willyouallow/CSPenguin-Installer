@@ -34,6 +34,49 @@ check_shell_folders() {
     done
 }
 
+# Read only the saved Wine profiles. Starting Wine to query its registry can
+# itself start the desktop and update the prefix. Never log incoming URLs.
+check_compatibility() {
+    local scheme handler
+    echo "[CLIP STUDIO compatibility]"
+    if [[ -r $WINEPREFIX/user.reg ]]; then
+        LC_ALL=C awk '
+            BEGIN {
+                app[1]="CLIPStudio.exe"; app[2]="CLIPStudioPaint.exe"; app[3]="msedgewebview2.exe"
+            }
+            /^\[/ { section=tolower($1); next }
+            tolower($0) ~ /^"version"="[a-z0-9.]+"$/ { split($0, fields, "\""); version[section]=fields[4] }
+            END {
+                base=version["[software\\\\wine]"]
+                print "  - Saved Wine default: " (base ? base : "no override")
+                for (i=1; i<=3; i++) {
+                    value=version["[software\\\\wine\\\\appdefaults\\\\" tolower(app[i]) "]"]
+                    print "  - " app[i] ": " (value ? value : "inherits default")
+                }
+            }
+        ' "$WINEPREFIX/user.reg"
+    else
+        warn "Wine profiles unavailable: user.reg missing or unreadable"
+    fi
+    if ! command -v xdg-mime >/dev/null; then
+        info "xdg-mime unavailable; desktop URL handlers were not checked"
+        return
+    fi
+    for scheme in https clipstudio clipstudiopaint; do
+        handler=$(xdg-mime query default "x-scheme-handler/$scheme" 2>/dev/null) || handler=''
+        if [[ $handler == *.desktop && $handler != *[[:cntrl:]]* ]]; then
+            info "$scheme: Linux handler $handler"
+        else
+            info "$scheme: no default Linux handler detected"
+        fi
+    done
+}
+
+if [[ ${1:-} == --compat ]]; then
+    check_compatibility
+    exit 0
+fi
+
 check_runtime_libs() {
     local label="$1" path="$2" deps missing
     if [[ ! -f $path ]]; then warn "$label MISSING ($path)"; return; fi
