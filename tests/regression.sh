@@ -220,7 +220,33 @@ done
 PATH="$tmp/warm-test:/usr/bin" "$launcher/csp-prewarm.sh" 'test user'
 [[ $(grep -c '^/' "$HOME/warmed") == 8 ]]
 grep -Fxq "$tools/EditImageTool.todb" "$HOME/warmed"
-echo 'ok: bounded post-start preloading targets brush data, previews and legacy catalogs only'
+echo 'ok: bounded database preloading prioritizes brush data, previews and legacy catalogs'
+
+# The login service can cache Paint without starting Wine, loading arbitrary
+# plugins or following DLL symlinks. Keep the database budget independent.
+paint_dir=${csp%/*}
+echo MZ > "$csp"
+touch "$paint_dir"/{QmPdkDll,ailia,skia,libfbxsdk,unrelated}.dll
+ln -s "$preview/EBWebView/cache.db" "$paint_dir/icuuc65.dll"
+cp "$HOME/warmed" "$HOME/databases"
+: > "$HOME/warmed"
+PATH="$tmp/warm-test:/usr/bin" "$launcher/csp-prewarm.sh" 'test user'
+{
+    cat "$HOME/databases"
+    printf '%s\n' -q -c 96M -- "$csp"
+    printf '%s\n' -q -c 8M -- "$paint_dir"/{QmPdkDll,ailia,libfbxsdk,skia}.dll
+} > "$HOME/expected"
+diff -u "$HOME/expected" "$HOME/warmed"
+: > "$HOME/warmed"
+CSP_PRELOAD_PAINT=0 PATH="$tmp/warm-test:/usr/bin" "$launcher/csp-prewarm.sh" 'test user'
+cmp "$HOME/databases" "$HOME/warmed"
+mv "$csp" "$tmp/paint.exe"
+ln -s "$tmp/paint.exe" "$csp"
+: > "$HOME/warmed"
+PATH="$tmp/warm-test:/usr/bin" "$launcher/csp-prewarm.sh" 'test user'
+cmp "$HOME/databases" "$HOME/warmed"
+mv -fT "$tmp/paint.exe" "$csp"
+echo 'ok: login cache reads only the bounded Paint executable and known local DLLs, with an opt-out'
 rm "$sys32/mfplat.dll" "$XDG_DATA_HOME/thumbnailers/clip.thumbnailer"
 : > "$CALLS"
 ./install.sh -u > "$tmp/update"

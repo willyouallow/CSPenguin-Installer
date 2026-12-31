@@ -30,6 +30,15 @@ Unless marked as hardware tests, the measurements below used llvmpipe. The insta
 - **Preparing a file path:** with a running Wine server, the launcher took 119.84 ms with `winepath` and 2.15 ms with default drive mapping (medians of 12 runs each). Both produced the same Windows path. The timer stopped before launching Paint.
 - **Launching Paint:** in six interleaved runs with a 3840 × 2160 `.clip` in the virtual desktop, the median time to the canvas was 19.78 s with the launcher from `4fd412c` and 19.72 s with the changes. This includes a fixed delay for choosing the edition. The grade dialog was covered in all three baseline runs and visible in all three runs with the helper. The timing difference was smaller than the run-to-run variation.
 
+### Cold file cache
+
+On an NVMe drive with Btrfs, we compared the login script from `cd385cf` with the version that also reads the Paint executable and five large DLLs. We used an isolated copy of Paint EX 5.0.4 and identified 30 local DLLs in its import table. Before each run we evicted only those 31 test files from the page cache with `POSIX_FADV_DONTNEED` and checked with `mincore` that no pages remained resident. Each result is the median of nine runs per version, alternating the order.
+
+- The login job took 5.79 ms before and 87.09 ms after. It left 115.62 MiB of the 119.61 MiB test set in cache, up from zero.
+- After the job finished, reading those files with `pread` in 256 KiB chunks took 76.97 ms before and 24.55 ms after. A separate test that mapped the files and touched one byte per 4 KiB page took 78.48 ms before and 17.47 ms after.
+
+These tests time file access only. The host was still failing to create threads, so we could not measure the effect on time to canvas. Already cached files may see little benefit.
+
 ### Renderer and idle CPU
 
 With Paint EX 5.0.4, Wine 11.4, a 1600 × 1000 virtual desktop at 60 Hz and llvmpipe, `perf` samples showed one thread spending much of its time in DXGI and high-resolution clock calls. DXVK 3.1.1 also logged `DxgiOutput::WaitForVBlank: Inaccurate`. WineD3D can avoid this busy wait. The launcher offers it per session with `--wined3d`.

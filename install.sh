@@ -1165,8 +1165,24 @@ for file in "$roaming"/CELSYS/CLIPStudioPaint/*/CacheData/{SubToolPreview,PostSc
             "$roaming"/CELSYS/CLIPStudioPaint/*/Placement/placement.sqlite; do
     [[ -f $file && -r $file && ! -L $file ]] && files+=("$file")
 done
-# One reader, at most 8 MiB per file and 64 MiB in total. No SQLite writes.
+# Idle I/O priority applies only to this login job and its readers. The
+# server and Paint keep their normal priority, even on a slow boot drive.
+if command -v ionice >/dev/null; then ionice -c 3 -p "$$" 2>/dev/null || :; fi
+# Up to 64 MiB of brush data. No SQLite writes.
 if (( ${#files[@]} )); then head -q -c 8M -- "${files[@]:0:8}" >/dev/null; fi
+
+# These large Paint imports are separate from the brush databases. Warm
+# the page cache once at login, without starting a Wine client or opening
+# any documents. The executable and DLLs add at most 96 + 5 × 8 MiB.
+paint="$WINEPREFIX/drive_c/Program Files/CELSYS/CLIP STUDIO 1.5/CLIP STUDIO PAINT"
+exe="$paint/CLIPStudioPaint.exe"
+[[ ${CSP_PRELOAD_PAINT:-1} != 0 && -f $exe && -s $exe && -r $exe && ! -L $exe ]] || exit 0
+head -q -c 96M -- "$exe" >/dev/null
+libs=()
+for file in "$paint"/{QmPdkDll,ailia,libfbxsdk,icuuc65,skia}.dll; do
+    [[ -f $file && -r $file && ! -L $file ]] && libs+=("$file")
+done
+if (( ${#libs[@]} )); then head -q -c 8M -- "${libs[@]}" >/dev/null; fi
 WARMEOF
     [[ -d $HOME/.config/systemd/user ]] || mkdir -p "$HOME/.config/systemd/user"
     _save_text "$HOME/.config/systemd/user/csp-wineserver.service" 644 << EOF
@@ -2103,7 +2119,7 @@ if pgrep -fi huion >/dev/null 2>&1; then
 fi
 
 info "pre-warming the wineserver at login"
-info "keeps Wine ready and loads material databases once per login."
+info "keeps Wine ready and caches Paint and brush data once per login."
 gap
 if (( DRY_RUN )); then
     _prewarm=y

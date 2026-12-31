@@ -121,7 +121,7 @@ This will migrate any old rules previous versions created and apply the current 
 9. `.clip` file thumbnails via a native thumbnailer binary (must be enabled in your file manager — on Dolphin/KDE: _Configure Dolphin → Interface → Previews_ → tick "Clip Studio Paint File", then restart Dolphin)
 10. `.clip` file association so double-clicking opens CSP
 11. KDE window rules (KDE only) so ribbon bar dropdowns appear on top of CSP instead of behind it. If this doesn't apply properly you can right click your CSP icon in your taskbar or set up window rules yourself!
-12. An optional wineserver service that warms brush data at login. The launcher skips the library scan when opening a drawing.
+12. An optional wineserver service that caches Paint and brush data at login. The launcher skips the library scan when opening a drawing.
 
 ## Startup and brushes
 
@@ -137,7 +137,16 @@ With a 2D drawing open on an Intel/NVIDIA laptop, Paint used about 49% of one CP
 
 **If switching from the eraser back to a brush feels slow:** choose the brush, then switch the **Tool Group** dock to **Brush Size** or **Tool Settings** while drawing. You can also collapse just that dock with its double arrow. Keep using `E` and `B` to switch tools. Return to **Tool Group** to pick another brush. This avoids redrawing the list on each switch and keeps your brushes intact. [Test results and limitations](docs/upstream-issues.md#performance-measurements)
 
-The optional user service starts Wine's server first, then reads up to 8 MiB each from at most eight tool, preset, catalog and cache files. It checks `AppData/Roaming/CELSYSUserData/CELSYS` first, falling back to older locations without walking the material library. This warms Linux's file cache. Paint still builds its own brush previews. For large groups, try **Tool Group menu → View → Text** to skip stroke previews; switch back to **Stroke** for the original view.
+**First launch after login:** the optional `csp-wineserver.service` starts Wine's server, then reads up to 64 MiB of brush and catalog data, 96 MiB of the Paint executable and 8 MiB each from five DLLs. This moves some disk reads to login without opening the editor. Linux can reclaim the cached pages. The reader runs at low CPU priority and requests idle I/O priority when `ionice` is available. [File read measurements](docs/upstream-issues.md#cold-file-cache)
+
+To keep just the original brush preload, run `systemctl --user edit csp-wineserver.service` and add the following lines. The change takes effect the next time the service starts.
+
+```ini
+[Service]
+Environment=CSP_PRELOAD_PAINT=0
+```
+
+Paint still builds its own brush previews. For large groups, try **Tool Group menu → View → Text** to skip stroke previews; switch back to **Stroke** for the original view.
 
 Wine 11.4 uses NTSync automatically when supported. `./debug.sh` reports whether `/dev/ntsync` is available and checks whether the running CSPenguin service has the device open. Wine can also run without it. The installer leaves system and user file descriptor limits unchanged.
 
