@@ -5,6 +5,7 @@ set -euo pipefail
 WINEPREFIX="${WINEPREFIX:-$HOME/.wine-csp}"
 LAUNCHER_DIR="$HOME/.local/share/cspenguin"
 DOWNLOAD_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/csp-install"
+WINE_SHORTCUTS="$HOME/.local/share/applications/wine/Programs/CLIP STUDIO"
 
 DESKTOP_FILE="$HOME/.local/share/applications/clipstudiopaint.desktop"
 DESKTOP_STUDIO="$HOME/.local/share/applications/clipstudio.desktop"
@@ -21,6 +22,28 @@ owns_magic_link() {
 
 ok()    { echo "  + $1"; }
 warn()  { echo "  ! $1"; }
+
+# Refuse before stopping services or removing anything. realpath -ms keeps a
+# link inside a managed tree visible even when its target lives elsewhere.
+protect_prefix() {
+    local root prefix mode
+    for mode in -ms -m; do
+        root=$(realpath "$mode" -- "$1")
+        prefix=$(realpath "$mode" -- "$2")
+        if [[ $prefix == "$root" || $prefix == "$root/"* ]]; then
+            warn "Unsafe WINEPREFIX inside $1: $2. Move the prefix outside CSPenguin's managed directories first."
+            exit 1
+        fi
+    done
+    if [[ -d $1 ]]; then
+        local nested
+        nested=$(find -H "$1" -name drive_c -print -quit)
+        if [[ -n $nested ]]; then
+            warn "Unsafe WINEPREFIX inside $1: ${nested%/*}. Move the prefix outside CSPenguin's managed directories first."
+            exit 1
+        fi
+    fi
+}
 
 remove_file() {
     local path="$1" label="${2:-$1}"
@@ -58,6 +81,15 @@ else
 fi
 [[ "${confirm,,}" == "y" ]] || { echo "  Aborted."; exit 0; }
 
+for dir in "$LAUNCHER_DIR" "$WINEPREFIX"; do
+    [[ -d $dir ]] || continue
+    exec {fd}<"$dir"
+    flock -n -x "$fd" || { warn "Another CSPenguin operation is using $dir"; exit 1; }
+done
+for dir in "$LAUNCHER_DIR" "$DOWNLOAD_CACHE" "$WINE_SHORTCUTS"; do
+    protect_prefix "$dir" "$WINEPREFIX"
+done
+
 echo ""
 
 # Stop the service before removing its executable and prefix.
@@ -83,7 +115,7 @@ remove_file "$DESKTOP_SHORTCUT_STUDIO" "desktop shortcut (clipstudio)"
 
 # winemenubuilder leftovers
 rm -f "$HOME/Desktop/CLIP STUDIO.desktop" 2>/dev/null
-rm -rf "$HOME/.local/share/applications/wine/Programs/CLIP STUDIO" 2>/dev/null
+rm -rf -- "$WINE_SHORTCUTS" 2>/dev/null
 
 # launcher dir (includes bundled wine, dcomp.dll, launch scripts)
 if owns_magic_link; then rm -- "$HOME/.magic"; fi

@@ -28,6 +28,7 @@ exec /usr/bin/mv "$@"
 EOF
 chmod +x "$tmp/bin/"*
 ln -s /usr/bin/false "$tmp/bin/wget"
+ln -s /usr/bin/false "$tmp/bin/curl"
 printf 'stock server' > "$server"
 printf 'stock client' > "$client"
 chmod +x "$server" "$client"
@@ -67,6 +68,25 @@ printf 'stock client' > "$client.csp-stock"
 TEST_LIBC=2.37 run --restore-ui
 run --restore-ui
 stock
+for damage in missing empty; do
+    run --paint-ui
+    if [[ $damage == missing ]]; then rm "$client"; else : > "$client"; fi
+    if run --update -n || run --paint-ui; then exit 1; fi
+    run --restore-ui -n
+    [[ ! -s $client ]]
+    run --restore-ui
+    stock
+done
+printf 'truncated' > "$client"
+if run --update -n || run --update-wine || run --restore-ui; then exit 1; fi
+[[ $(<"$client") == truncated ]]
+rm "$client"
+echo invalid > "$client.csp-stock"
+if run --restore-ui; then exit 1; fi
+[[ ! -e $client ]]
+printf 'stock client' > "$client.csp-stock"
+run --restore-ui
+stock
 echo 'ok: atomic replacement, rollback, repeated install and verified restore'
 cache="$XDG_CACHE_HOME/csp-install/patches/paint-ui"
 rev=$(sed -n 's/^ASSET_REV=//p' install.sh)
@@ -92,12 +112,35 @@ dxgi_hash=$(sha "$sys32/dxgi.dll")
 d3d_hash=$(sha "$sys32/d3d11.dll")
 sed -e "s/e3c1178eb7f0dd59f91bcfcc257549e5b9cfdb5e8508719293de7f8704f53160/$dxgi_hash/" \
     -e "s/0a203b6255c893430f0a8461c618962df04e62aa41538d5a875b21868317cf9f/$d3d_hash/" \
+    -e "s/^STOCK_WIN32U_SHA=.*/STOCK_WIN32U_SHA=$client_hash/" \
     install.sh > "$tmp/install.sh"
 if run --paint-idle --dry-run; then exit 1; fi
 grep -q 'Run --update first' "$tmp/log"
 grep -F 'export WINEDLLOVERRIDES=' install.sh | grep -F '*dxgi' >> "$launcher/csp-launch.sh"
 run --paint-idle --dry-run
 [[ ! -e $local_dxgi ]]
+# Hold a real reinstall just after its DXGI check. Even an installer using a
+# different HOME must not publish a local DXGI while our prefix is busy.
+mkfifo "$tmp/ready" "$tmp/release"
+# Expand TEST_ROOT in the paused installer.
+# shellcheck disable=SC2016
+sed -e 's#</dev/tty##g' -e '/^_check_paint_idle reinstall$/a echo ready > "$TEST_ROOT/ready"; read -r _ < "$TEST_ROOT/release"; exit 0' \
+    "$tmp/install.sh" > "$tmp/reinstall.sh"
+TEST_ROOT="$tmp" timeout 10 bash "$tmp/reinstall.sh" <<< 3 > "$tmp/menu" 2>&1 &
+pid=$!
+timeout 5 cat "$tmp/ready" > /dev/null
+for flag in --update --update-wine --paint-idle --restore-idle; do
+    if run "$flag"; then exit 1; fi
+    grep -q 'Another CSPenguin operation' "$tmp/log"
+done
+if HOME="$tmp/other" run --paint-idle; then exit 1; fi
+grep -q 'Another CSPenguin operation' "$tmp/log"
+if bash uninstall.sh <<< y > "$tmp/log"; then exit 1; fi
+grep -q 'Another CSPenguin operation' "$tmp/log"
+echo release > "$tmp/release"
+wait "$pid"
+[[ ! -e $local_dxgi ]]
+echo 'ok: reinstall, updates, removal and Paint operations share a prefix lock'
 if run --paint-idle --restore-ui || run --update --restore-idle; then exit 1; fi
 if bash -s -- --paint-idle < "$tmp/install.sh" > "$tmp/log" 2>&1; then exit 1; fi
 mv "$wine/bin/wine" "$tmp/saved-wine"
@@ -137,6 +180,18 @@ run --restore-idle --dry-run
 cmp patches/paint-idle/dxgi.dll "$local_dxgi"
 run --dry-run --update
 run --dry-run --update-wine
+echo other > "$sys32/d3d11.dll"
+for op in --update --update-wine; do
+    if run "$op"; then exit 1; fi
+    grep -q 'original DXVK 3.1.1' "$tmp/log"
+    cmp patches/paint-idle/dxgi.dll "$local_dxgi"
+done
+printf d3d11 > "$sys32/d3d11.dll"
+echo custom > "$dir/D3D11.DLL"
+if run --update -n; then exit 1; fi
+grep -q 'Conflicting local DLL' "$tmp/log"
+rm "$dir/D3D11.DLL"
+echo 'ok: updates reject a mismatched system pair or a conflicting local D3D11'
 echo custom > "$dir/DXGI.DLL"
 if run --paint-idle || run --restore-idle || run --dry-run; then exit 1; fi
 grep -q 'Resolve duplicate' "$tmp/log"
@@ -148,14 +203,14 @@ run --paint-idle
 [[ ! -e $local_dxgi ]]
 if run --dry-run; then exit 1; fi
 grep -q 'before reinstalling' "$tmp/log"
-ln -s /usr/bin/false "$tmp/bin/curl"
 sed 's#</dev/tty##g' "$tmp/install.sh" > "$tmp/menu.sh"
 if bash "$tmp/menu.sh" --update-wine > "$tmp/log" 2>&1 <<< 2; then exit 1; fi
 grep -q 'before reinstalling' "$tmp/log"
 [[ $(sha "$sys32/dxgi.dll") == "$dxgi_hash" && $(sha "$sys32/d3d11.dll") == "$d3d_hash" ]]
 rm "$sys32/d3d11.dll"
 rm "$launcher/csp-launch.sh"
-run --restore-idle
+touch "$tmp/not-a-directory"
+XDG_CACHE_HOME="$tmp/not-a-directory" run --restore-idle
 run --restore-idle
 [[ ! -e $local_dxgi && ! -e $dir/DXGi.DLL && -z $(find "$dir" -name '.paint-idle.*' -print -quit) ]]
 echo 'ok: Paint-only DXGI checks the DXVK pair, preserves custom DLLs and restores offline'

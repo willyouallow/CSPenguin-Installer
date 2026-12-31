@@ -88,6 +88,7 @@ mkdir -p "$runtime/bin" "$ft"/{lib32,lib64} "$runtime/lib/wine/"x86_64-{windows,
 touch "$csp" "$XDG_CACHE_HOME/csp-install/unrelated.part"
 echo ELF > "$runtime/lib/wine/x86_64-unix/ntdll.so"
 echo ELF > "$runtime/lib/wine/x86_64-unix/winex11.so"
+echo ELF > "$runtime/lib/wine/x86_64-unix/win32u.so"
 echo MZ > "$runtime/lib/wine/x86_64-windows/kernel32.dll"
 echo MZ > "$runtime/lib/wine/x86_64-windows/winepath.exe"
 echo custom > "$WINEPREFIX/dxvk.conf"
@@ -174,6 +175,28 @@ grep -Fq 'check WINEPREFIX' "$tmp/error"
 [[ ! -e $wrong && ! -e $CALLS && $(<"$launcher/csp-launch.sh") == 'custom launcher wine-11.4' ]]
 echo 'ok: Wine update rejects a missing CSP prefix before any network or service calls'
 
+for nested in "$runtime/prefix" "$launcher/wine-10.20/prefix" "$XDG_CACHE_HOME/csp-install/prefix"; do
+    mkdir -p "$nested"
+    echo artwork > "$nested/drawing.clip"
+    ln -s "$nested" "$tmp/alias"
+    for prefix in "$nested" "$tmp/alias" "${nested%/*}/./prefix/../prefix"; do
+        if WINEPREFIX="$prefix" ./install.sh --update-wine > "$tmp/error"; then exit 1; fi
+        grep -q 'Unsafe WINEPREFIX' "$tmp/error"
+        if WINEPREFIX="$prefix" bash uninstall.sh <<< y > "$tmp/error"; then exit 1; fi
+        grep -q 'Unsafe WINEPREFIX' "$tmp/error"
+        [[ $(<"$nested/drawing.clip") == artwork && -x $runtime/bin/wine && ! -e $CALLS ]]
+    done
+    rm "$tmp/alias"
+    mkdir "$nested/drive_c"
+    if ./install.sh --update-wine -n > "$tmp/error"; then exit 1; fi
+    grep -q 'Unsafe WINEPREFIX' "$tmp/error"
+    if bash uninstall.sh <<< y > "$tmp/error"; then exit 1; fi
+    grep -q 'Unsafe WINEPREFIX' "$tmp/error"
+    [[ $(<"$nested/drawing.clip") == artwork && -x $runtime/bin/wine ]]
+    rm -rf -- "$nested"
+done
+echo 'ok: nested prefixes and aliases block upgrade and removal before any service changes'
+
 # Simulate a damaged runtime and bad cached download. Neither an unreadable
 # archive nor a valid archive with missing binaries may destroy the runtime.
 mv "$runtime/bin/wineserver" "$tmp/server"
@@ -187,9 +210,14 @@ if grep -Fq 'extracting Wine' "$tmp/error"; then exit 1; fi
 # Pin synthetic archives in a temporary checkout to exercise extraction.
 ln -s "$root/patches" "$tmp/patches"
 pin_archive() {
-    local sum
+    local sum dxgi d3d
     sum=$(sha256sum < "$archive")
-    sed "s/^WINE_SHA256=.*/WINE_SHA256=${sum%% *}/" install.sh > "$tmp/install.sh"
+    dxgi=$(printf dxgi | sha256sum)
+    d3d=$(printf d3d11 | sha256sum)
+    sed -e "s/^WINE_SHA256=.*/WINE_SHA256=${sum%% *}/" \
+        -e "s/e3c1178eb7f0dd59f91bcfcc257549e5b9cfdb5e8508719293de7f8704f53160/${dxgi%% *}/" \
+        -e "s/0a203b6255c893430f0a8461c618962df04e62aa41538d5a875b21868317cf9f/${d3d%% *}/" \
+        install.sh > "$tmp/install.sh"
     chmod +x "$tmp/install.sh"
 }
 for kind in corrupt partial; do
@@ -206,15 +234,29 @@ done
 mv "$tmp/server" "$runtime/bin/wineserver"
 echo 'ok: corrupt and incomplete Wine archives leave the previous runtime in place'
 
-idle_dll="${csp%/*}/dxgi.dll"
-cp patches/paint-idle/dxgi.dll "$idle_dll"
+echo old > "$sys32/dcomp.dll"
+echo old > "$launcher/dcomp.dll"
+if (trap '' XFSZ; ulimit -f 20; ./install.sh -u) &> "$tmp/error"; then exit 1; fi
+[[ $(<"$sys32/dcomp.dll") == old && $(<"$launcher/dcomp.dll") == old ]]
+if IMPORT_STATUS=3 ./install.sh -u > "$tmp/error"; then exit 1; fi
+[[ $(<"$sys32/dcomp.dll") == old && $(<"$launcher/dcomp.dll") == old ]]
+[[ $(<"$launcher/csp-launch.sh") == 'custom launcher wine-11.4' && ! -e $launcher/csp-dialogs.py ]]
+[[ ! -e $sys32/mfplat.dll && -z $(find "$HOME" -name '.csp-update.*' -print -quit) ]]
+echo 'ok: incomplete copies and late registry failures preserve both DLLs and remove new files'
+
+fonts="$WINEPREFIX/drive_c/windows/Fonts"
+mkdir -p "$fonts"
+echo personal > "$fonts/sourcehansans.ttc"
+printf '%s\n' '[Software\\Wine\\Fonts\\Replacements] 123' '"Meiryo"="Personal font"' > "$WINEPREFIX/user.reg"
+: > "$CALLS"
 ./install.sh --update > "$tmp/update"
-cmp patches/paint-idle/dxgi.dll "$idle_dll"
 [[ $(grep -c '^wine ' "$CALLS") == 1 ]]
 grep -Fxq 'REGEDIT4' "$HOME/import.reg"
 grep -Fxq '"mfplat"="native,builtin"' "$HOME/import.reg"
 grep -Fxq '"dcomp"="native,builtin"' "$HOME/import.reg"
-grep -Fxq '"Meiryo"="WenQuanYi Micro Hei"' "$HOME/import.reg"
+if grep -Eq 'Source Han Sans|Meiryo|ClientSideAntiAlias|"Cache"=' "$HOME/import.reg"; then exit 1; fi
+[[ $(<"$fonts/sourcehansans.ttc") == personal ]]
+rm "$WINEPREFIX/user.reg"
 [[ $(grep -c '^"Start"=dword:00000004$' "$HOME/import.reg") == 2 ]]
 if grep -Eq '^"(concrt140|Version)"=' "$HOME/import.reg"; then exit 1; fi
 if IMPORT_STATUS=3 ./install.sh -u > "$tmp/failed-import"; then exit 1; fi
@@ -296,9 +338,29 @@ backups=("$launcher"/csp-launch.sh.bak.*)
 [[ ${#backups[@]} == 1 ]]
 echo 'ok: update repairs patches and previews, preserves configuration and skips repeated font caching'
 
+mv "$WINEPREFIX/dxvk.conf" "$tmp/config"
+mv "$fonts/wqy-microhei.ttc" "$tmp/font"
+echo custom > "$fonts/WQY-MicroHei.TTC"
+for kind in empty linked dangling; do
+    case $kind in
+        empty) : > "$WINEPREFIX/dxvk.conf" ;;
+        linked) : > "$tmp/user"; ln -s "$tmp/user" "$WINEPREFIX/dxvk.conf" ;;
+        dangling) ln -s "$tmp/dangling" "$WINEPREFIX/dxvk.conf" ;;
+    esac
+    ./install.sh -u > "$tmp/update"
+    [[ ! -s $WINEPREFIX/dxvk.conf && ! -s $tmp/user && ! -e $tmp/dangling ]]
+    [[ $kind == empty || -L $WINEPREFIX/dxvk.conf ]]
+    [[ $(<"$fonts/WQY-MicroHei.TTC") == custom && ! -e $fonts/wqy-microhei.ttc ]]
+    rm "$WINEPREFIX/dxvk.conf"
+done
+mv "$tmp/config" "$WINEPREFIX/dxvk.conf"
+rm "$fonts/WQY-MicroHei.TTC"
+mv "$tmp/font" "$fonts/wqy-microhei.ttc"
+echo 'ok: custom fonts, empty DXVK configs and live or broken symlinks survive updates'
+
 # Check each executable independently, including a standalone winepath.
 expect_incomplete_wine() {
-    if ./install.sh --update -n &> "$tmp/error"; then exit 1; fi
+    if "${1:-./install.sh}" --update -n &> "$tmp/error"; then exit 1; fi
     grep -Fq 'run --update-wine' "$tmp/error"
 }
 for exe in "$runtime"/bin/{wine,wineserver,winepath}; do
@@ -329,18 +391,60 @@ grep -Fq 'run --update-wine' "$tmp/error"
 tar -cf "$archive" -C "$launcher" wine-11.4/bin wine-11.4/lib64
 pin_archive
 if "$tmp/install.sh" --update-wine &> "$tmp/error"; then exit 1; fi
-grep -Fq '64-bit component (ntdll.so, winex11.so, kernel32.dll, winepath.exe)' "$tmp/error"
+grep -Fq '64-bit component (ntdll.so, winex11.so, win32u.so, kernel32.dll, winepath.exe)' "$tmp/error"
 [[ -s $ft/lib32/libfreetype.so.6 ]]
 echo ELF > "$ntdll"
+client="${ntdll%/*}/win32u.so"
+tar -cf "$archive" -C "$launcher" wine-11.4/bin wine-11.4/lib64
+pin_archive
+rm "$client"
+echo previous > "$runtime/marker"
+if "$tmp/install.sh" --update-wine &> "$tmp/error"; then exit 1; fi
+grep -q 'FreeType' "$tmp/error"
+[[ $(<"$runtime/marker") == previous && ! -e $client && -s $ft/lib32/libfreetype.so.6 ]]
+rm "$runtime/marker"
+echo ELF > "$client"
 tar -cf "$archive" -C "$launcher" wine-11.4
 pin_archive
-for target in "$ntdll" "$winepath" "$runtime/lib64/wine/x86_64-windows/winepath.exe" "$runtime/lib64/wine/x86_64-unix/winex11.so"; do
+rm "$client"
+echo previous > "$runtime/marker"
+: > "$CALLS"
+if IMPORT_STATUS=3 "$tmp/install.sh" --update-wine &> "$tmp/error"; then exit 1; fi
+grep -q 'could not apply Wine registry' "$tmp/error"
+[[ $(<"$runtime/marker") == previous && ! -e $client && -z $(find "$launcher" -name '.wine-extract.*' -print -quit) ]]
+diff -u - <(grep -E '^systemctl --user (start|stop) |^wine regedit' "$CALLS") <<'EOF'
+systemctl --user stop csp-wineserver.service
+wine regedit /S -
+systemctl --user start csp-wineserver.service
+EOF
+cat > "$tmp/bin/mv" <<'EOF'
+#!/bin/bash
+/usr/bin/mv "$@" || exit 1
+if [[ ${!#} == "$FAIL_AFTER" ]]; then kill -s "$SIGNAL" "$PPID"; fi
+EOF
+chmod +x "$tmp/bin/mv"
+echo 'previous wine-11.4' > "$launcher/csp-launch.sh"
+for sig in HUP TERM; do
+    : > "$CALLS"
+    if FAIL_AFTER="$launcher/csp-launch.sh" SIGNAL=$sig "$tmp/install.sh" --update-wine &> "$tmp/error"; then exit 1; fi
+    [[ $(<"$runtime/marker") == previous && ! -e $client && $(<"$launcher/csp-launch.sh") == 'previous wine-11.4' ]]
+    grep -q '^systemctl --user start ' "$CALLS"
+    if grep -q '^wine regedit' "$CALLS"; then exit 1; fi
+done
+rm "$tmp/bin/mv"
+echo 'ok: interrupted launcher generation rolls back Wine, defers registry changes and resumes the service'
+echo 'ok: FreeType and registry failures after extraction restore the old Wine bundle'
+idle_dll="${csp%/*}/dxgi.dll"
+cp patches/paint-idle/dxgi.dll "$idle_dll"
+printf dxgi > "$sys32/dxgi.dll"
+printf d3d11 > "$sys32/d3d11.dll"
+for target in "$client" "$ntdll" "$winepath" "$runtime/lib64/wine/x86_64-windows/winepath.exe" "$runtime/lib64/wine/x86_64-unix/winex11.so"; do
     case $target in
         "$winepath") ln -sfn missing "$winepath" ;;
         "$ntdll") rm "$ntdll" ;;
         *) : > "$target" ;;
     esac
-    expect_incomplete_wine
+    expect_incomplete_wine "$tmp/install.sh"
     : > "$HOME/import.reg"
     "$tmp/install.sh" --update-wine > "$tmp/update"
     if grep -Eq '^"Version"=|AppDefaults' "$HOME/import.reg"; then exit 1; fi
@@ -351,7 +455,7 @@ done
 mv -T "$tmp/winepath" "$winepath"
 rm "$idle_dll"
 mv "$runtime/lib64/wine" "$runtime/lib/"
-echo 'ok: Wine repair restores ntdll.so, the winepath symlink, winepath.exe and winex11.so from a complete lib64 archive'
+echo 'ok: Wine repair restores win32u.so, ntdll.so, winepath, winepath.exe and winex11.so from a complete lib64 archive'
 
 icons="$XDG_DATA_HOME/icons/hicolor"
 entries="$XDG_DATA_HOME/applications"
@@ -708,6 +812,29 @@ PY
         grep -Fxq "winemenubuilder.exe=d $path" "$CALLS"
     done
     echo 'ok: different local installers and URLs with identical basenames stay separate'
+
+    # Populate a clean prefix from the Wine stub only after the installer
+    # has decided whether it is safe to seed font replacements.
+    fresh="$tmp/fresh prefix"
+    cat > "$runtime/bin/wine" <<'EOF'
+#!/bin/bash
+case $1 in
+    wineboot.exe)
+        mkdir -p "$WINEPREFIX/drive_c/windows/system32/gecko/2.47.4/wine_gecko" "${FRESH_PAINT%/*}" "$WINEPREFIX/drive_c/Program Files (x86)/Microsoft/EdgeWebView/Application/1.2.3.4"
+        echo MZ > "$FRESH_PAINT"
+        echo MZ > "$WINEPREFIX/drive_c/Program Files (x86)/Microsoft/EdgeWebView/Application/1.2.3.4/msedgewebview2.exe" ;;
+    regedit) cat >> "$HOME/fresh.reg" ;;
+    reg) printf '    pv    REG_SZ    1.2.3.4\r\n' ;;
+esac
+EOF
+    echo cached > "$cache/MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
+    fresh_paint="$fresh/${csp#"$WINEPREFIX"/}"
+    FRESH_PAINT="$fresh_paint" WINEPREFIX="$fresh" run_setup
+    grep -Fxq '"Meiryo"="WenQuanYi Micro Hei"' "$HOME/fresh.reg"
+    if grep -q 'Source Han Sans' "$HOME/fresh.reg"; then exit 1; fi
+    cmp patches/fonts/wqy-microhei.ttc "$fresh/drive_c/windows/Fonts/wqy-microhei.ttc"
+    grep -q 'dxgi.deferSurfaceCreation' "$fresh/dxvk.conf"
+    echo 'ok: fresh prefixes still receive the CJK mappings, font and DXVK defaults'
 fi
 
 [[ ! -e "$HOME/.magic" ]]

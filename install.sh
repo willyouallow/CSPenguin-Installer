@@ -106,14 +106,33 @@ _on_error() {
 
 # cleanup
 _started_prefix=0
+_committed=0
+_resume_prewarm=0
+_wine_stage=''
+_idle_stage=''
+_file_stages=()
+_file_targets=()
+_launcher_backups=()
+_locks=()
 cleanup() {
-    [[ $DRY_RUN -eq 1 ]] && return
+    local lock rollback=$((1 - _committed))
+    (( ! DRY_RUN )) || return 0
+    trap - ERR
+    trap '' HUP INT TERM
     # Cancelling the menu or a failed download must not stop the user's Wine session.
     if (( _started_prefix )); then
         WINEPREFIX="$WINEPREFIX" "$WINESERVER_BIN" -k 2>/dev/null || true
     fi
+    _finish_files "$rollback"
+    _finish_wine "$rollback"
+    if (( rollback && ${#_launcher_backups[@]} )); then rm -f -- "${_launcher_backups[@]}" || :; fi
+    if (( _resume_prewarm )); then
+        systemctl --user start csp-wineserver.service 2>/dev/null || echo 'Could not resume wineserver service' >&2
+    fi
+    if [[ -n $_idle_stage ]]; then rm -f -- "$_idle_stage"; fi
+    # Wine may have inherited descriptors. Explicitly release our locks.
+    for lock in "${_locks[@]}"; do flock -u "$lock" || :; done
 }
-trap cleanup EXIT
 
 # paths
 _candidate="$(cd "$(dirname "${BASH_SOURCE[0]:-/}")" 2>/dev/null && pwd)"
@@ -152,7 +171,7 @@ LAUNCHER_STUDIO="$LAUNCHER_DIR/clipstudio-launch.sh"
 CSP_INSTALL_PATH="$WINEPREFIX/drive_c/Program Files/CELSYS/CLIP STUDIO 1.5/CLIP STUDIO PAINT/CLIPStudioPaint.exe"
 STUDIO_EXE="$WINEPREFIX/drive_c/Program Files/CELSYS/CLIP STUDIO 1.5/CLIP STUDIO/CLIPStudio.exe"
 SYS32="$WINEPREFIX/drive_c/windows/system32"
-LOG_FILE="${DOWNLOAD_DIR}/csp-install.log"
+LOG_FILE=/dev/null
 
 # helpers
 run() {
@@ -169,12 +188,12 @@ run() {
 }
 
 # Standalone installs must use the same patch set as this checkout.
-ASSET_REV=0857bfb1e0715fd8a09dd335a312847ecf36bb4d
+ASSET_REV=17f334f1e934a3b5c6145dec80d2923cb1d18748
 GH_RAW="https://raw.githubusercontent.com/$REPO/$ASSET_REV"
 
 # SHA-256 of the blobs at ASSET_REV. --update can also repair Wine 10.20.
 declare -A ASSET_SHA256=(
-    [patches/dcomp/dcomp.dll]=fb9cf150fd3a8548c2773d6524fecd7287a8a4793d8b021ac8a364d46fcdd653
+    [patches/dcomp/dcomp.dll]=ff677df0fb1f2961ac2e1eb3d3294a577e06948333b2586318812e2f426e09ea
     [patches/dcomp/libwinpthread-1.dll]=6d1cc25ce73fbc57c14abab949d4a76c6994335d7287caa2790488bef922d676
     [patches/fonts/wqy-microhei.ttc]=e4bca8df123ce01b104780f576ea1a58b9a5ff1662a91124b6d3180cb6c88212
     [patches/paint-ui/wineserver]=25aaaa598108edc2db0041c51a4327e22281d1586d8c75bdca57731fe4eac6f1
@@ -206,7 +225,7 @@ fetch_asset() {
     _try_fetch_patch "$rel" "$asset_path" || die "failed to download $rel"
 }
 
-# winetricks' cjkfonts pulls in a 112MB/28-face font (Source Han Sans >:C) that adds ~60s to every CSP startup. Swap it for something smaller to fix boot time. use --update to update your prefix.
+# Install a lightweight CJK font without removing any other typefaces.
 install_cjk_font_fix() {
     local font_src
     fetch_asset "patches/fonts/$font_file" font_src
@@ -217,22 +236,24 @@ install_cjk_font_fix() {
 
     local fonts_dir="$WINEPREFIX/drive_c/windows/Fonts"
     [[ -d $fonts_dir ]] || mkdir -p "$fonts_dir"
-    local fonts_changed=0
-    if ! cmp -s "$font_src" "$fonts_dir/$font_file"; then
-        cp "$font_src" "$fonts_dir/$font_file"
-        fonts_changed=1
-    fi
-    if [[ -e $fonts_dir/sourcehansans.ttc || -L $fonts_dir/sourcehansans.ttc ]]; then
-        rm -f "$fonts_dir/sourcehansans.ttc"
-        fonts_changed=1
-    fi
+    local file
+    for file in "$fonts_dir"/*; do
+        [[ ${file,,} == "${fonts_dir,,}/$font_file" ]] || continue
+        if [[ ! -f $file || -L $file ]] || ! cmp -s -- "$font_src" "$file"; then
+            warn "Keeping existing font: $file"
+        fi
+        return 0
+    done
+    _copy_patch "$font_src" "$fonts_dir/$font_file"
 
     # Refresh Fontconfig's index only when the prefix font files changed.
-    if (( fonts_changed )) && command -v fc-cache &>/dev/null; then
+    if command -v fc-cache &>/dev/null; then
         info "pre-generating font cache..."
         fc-cache -f "$fonts_dir" >> "$LOG_FILE" 2>&1 || true
     fi
-    CJK_READY=1
+    # A live wineserver may have newer settings than user.reg. Only seed a
+    # fresh prefix; never reset existing font mappings, cache or X11 options.
+    CJK_READY=$_new_prefix
     ok "CJK font: $font_name"
 }
 
@@ -240,65 +261,9 @@ _cjk_registry() {
     cat << REGEOF
 
 [HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion\Fonts]
-"Source Han Sans SC ExtraLight (TrueType)"=-
-"Source Han Sans SC Light (TrueType)"=-
-"Source Han Sans SC Normal (TrueType)"=-
-"Source Han Sans SC (TrueType)"=-
-"Source Han Sans SC Medium (TrueType)"=-
-"Source Han Sans SC Bold (TrueType)"=-
-"Source Han Sans SC Heavy (TrueType)"=-
-"Source Han Sans TC ExtraLight (TrueType)"=-
-"Source Han Sans TC Light (TrueType)"=-
-"Source Han Sans TC Normal (TrueType)"=-
-"Source Han Sans TC (TrueType)"=-
-"Source Han Sans TC Medium (TrueType)"=-
-"Source Han Sans TC Bold (TrueType)"=-
-"Source Han Sans TC Heavy (TrueType)"=-
-"Source Han Sans ExtraLight (TrueType)"=-
-"Source Han Sans Light (TrueType)"=-
-"Source Han Sans Normal (TrueType)"=-
-"Source Han Sans (TrueType)"=-
-"Source Han Sans Medium (TrueType)"=-
-"Source Han Sans Bold (TrueType)"=-
-"Source Han Sans Heavy (TrueType)"=-
-"Source Han Sans K ExtraLight (TrueType)"=-
-"Source Han Sans K Light (TrueType)"=-
-"Source Han Sans K Normal (TrueType)"=-
-"Source Han Sans K (TrueType)"=-
-"Source Han Sans K Medium (TrueType)"=-
-"Source Han Sans K Bold (TrueType)"=-
-"Source Han Sans K Heavy (TrueType)"=-
 "$font_name (TrueType)"="$font_file"
 
 [HKEY_LOCAL_MACHINE\Software\Microsoft\Windows\CurrentVersion\Fonts]
-"Source Han Sans SC ExtraLight (TrueType)"=-
-"Source Han Sans SC Light (TrueType)"=-
-"Source Han Sans SC Normal (TrueType)"=-
-"Source Han Sans SC (TrueType)"=-
-"Source Han Sans SC Medium (TrueType)"=-
-"Source Han Sans SC Bold (TrueType)"=-
-"Source Han Sans SC Heavy (TrueType)"=-
-"Source Han Sans TC ExtraLight (TrueType)"=-
-"Source Han Sans TC Light (TrueType)"=-
-"Source Han Sans TC Normal (TrueType)"=-
-"Source Han Sans TC (TrueType)"=-
-"Source Han Sans TC Medium (TrueType)"=-
-"Source Han Sans TC Bold (TrueType)"=-
-"Source Han Sans TC Heavy (TrueType)"=-
-"Source Han Sans ExtraLight (TrueType)"=-
-"Source Han Sans Light (TrueType)"=-
-"Source Han Sans Normal (TrueType)"=-
-"Source Han Sans (TrueType)"=-
-"Source Han Sans Medium (TrueType)"=-
-"Source Han Sans Bold (TrueType)"=-
-"Source Han Sans Heavy (TrueType)"=-
-"Source Han Sans K ExtraLight (TrueType)"=-
-"Source Han Sans K Light (TrueType)"=-
-"Source Han Sans K Normal (TrueType)"=-
-"Source Han Sans K (TrueType)"=-
-"Source Han Sans K Medium (TrueType)"=-
-"Source Han Sans K Bold (TrueType)"=-
-"Source Han Sans K Heavy (TrueType)"=-
 "$font_name (TrueType)"="$font_file"
 
 [HKEY_CURRENT_USER\Software\Wine\Fonts\Replacements]
@@ -384,8 +349,9 @@ _webview2_ready() {
 }
 
 _ensure_dxvk_config() {
-    [[ ! -s "$WINEPREFIX/dxvk.conf" ]] || return 0
-    cat > "$WINEPREFIX/dxvk.conf" << 'DXVKEOF'
+    local config="$WINEPREFIX/dxvk.conf"
+    [[ ! -e $config && ! -L $config ]] || return 0
+    _save_text "$config" 644 << 'DXVKEOF'
 dxgi.deferSurfaceCreation = True
 dxvk.enableGraphicsPipelineLibrary = True
 dxvk.numCompilerThreads = 0
@@ -525,15 +491,6 @@ _install_deps_apt() {
     _pm_install "${pkgs[@]}"
 }
 
-# log file
-if [[ $DRY_RUN -eq 1 ]]; then
-    LOG_FILE="/dev/null"
-else
-    mkdir -p "$DOWNLOAD_DIR"
-    : > "$LOG_FILE"
-    echo "CSPenguin-Installer > $(date)" >> "$LOG_FILE"
-fi
-
 # catch anything set -e would otherwise abort on without a friendly message
 trap '_on_error "$LINENO" "$BASH_COMMAND"' ERR
 
@@ -595,16 +552,44 @@ _try_fetch_patch() {
     fi
 }
 
+STOCK_WIN32U_SHA=482238c175dfd1b4734ecea41273c4689f3a6b6fdd8e707176c29346801a0db2
+
 # Check both installed and staged bundles without starting Wine.
 _wine_runtime_ready() {
-    local dir="$1" file
+    local dir="$1" file client="$1/lib/wine/x86_64-unix/win32u.so"
     for file in "$dir"/bin/{wine,wineserver,winepath}; do
         [[ -f "$file" && -s "$file" && -x "$file" ]] || return 1
     done
-    for file in x86_64-unix/{ntdll,winex11}.so x86_64-windows/{kernel32.dll,winepath.exe}; do
+    # A saved UI pair gives us known hashes. Never silently discard an
+    # unrecognized nonempty build when attempting a repair.
+    if [[ ${2:-} != restore && -f $client.csp-stock && -s $client ]] &&
+       ! _sha256_matches "$client" "$STOCK_WIN32U_SHA" &&
+       ! _sha256_matches "$client" "${ASSET_SHA256[patches/paint-ui/win32u.so]}"; then
+        die "Custom or damaged $client. Move it aside before running --restore-ui or --update-wine."
+    fi
+    for file in x86_64-unix/{ntdll,winex11,win32u}.so x86_64-windows/{kernel32.dll,winepath.exe}; do
+        if [[ ${2:-} == restore && $file == */win32u.so ]]; then continue; fi
         [[ -f "$dir/lib/wine/$file" && -s "$dir/lib/wine/$file" ]] ||
             [[ -f "$dir/lib64/wine/$file" && -s "$dir/lib64/wine/$file" ]] || return 1
     done
+}
+
+# Keep the previous bundle on the same filesystem through FreeType, patches
+# and launcher generation. Never discard the backup if a rollback itself fails.
+_finish_wine() {
+    [[ -n $_wine_stage ]] || return 0
+    if (( $1 )) && [[ -e $_wine_stage/previous || -L $_wine_stage/previous ]]; then
+        if [[ -e $WINE_DIR ]] && ! mv -T -- "$WINE_DIR" "$_wine_stage/failed"; then
+            echo "Could not roll back Wine; original saved in $_wine_stage/previous" >&2
+            return 0
+        fi
+        if ! mv -T -- "$_wine_stage/previous" "$WINE_DIR"; then
+            echo "Could not restore Wine; original saved in $_wine_stage/previous" >&2
+            return 0
+        fi
+    fi
+    rm -rf -- "$_wine_stage" || echo "Could not clean up $_wine_stage" >&2
+    _wine_stage=''
 }
 
 # ============================================================
@@ -616,23 +601,26 @@ _extract_wine() {
     info "extracting Wine ${WINE_VERSION}..."
     mkdir -p "$LAUNCHER_DIR"
     stage=$(mktemp -d "$LAUNCHER_DIR/.wine-extract.XXXXXX")
+    _wine_stage=$stage
     if ! tar -xf "$_wine_tar" -C "$stage"; then
-        rm -rf -- "$stage"
         die "Cannot extract $_wine_tar. Remove the damaged archive and retry."
     fi
     for candidate in "$stage/wine-${WINE_VERSION}"{,-amd64,-plain-amd64,-staging-amd64}; do
         _wine_runtime_ready "$candidate" || continue
-        if [[ -e "$WINE_DIR" ]]; then mv -- "$WINE_DIR" "$stage/previous"; fi
-        if ! mv -- "$candidate" "$WINE_DIR"; then
-            [[ ! -d "$stage/previous" ]] || mv -- "$stage/previous" "$WINE_DIR"
-            die "Could not replace $WINE_DIR; extracted files remain in $stage"
+        # Do not run a new Wine client against an older persistent server.
+        # Stop only our active service, after archive validation, and resume
+        # it on both success and rollback. Leave inactive services inactive.
+        if [[ -f $HOME/.config/systemd/user/csp-wineserver.service ]] &&
+           systemctl --user is-active --quiet csp-wineserver.service; then
+            _resume_prewarm=1
+            systemctl --user stop csp-wineserver.service || die 'Could not stop the wineserver service'
         fi
-        rm -rf -- "$stage"
+        if [[ -e $WINE_DIR || -L $WINE_DIR ]]; then mv -T -- "$WINE_DIR" "$stage/previous"; fi
+        mv -T -- "$candidate" "$WINE_DIR" || die "Could not replace $WINE_DIR"
         ok "Wine ${WINE_VERSION} extracted"
         return
     done
-    rm -rf -- "$stage"
-    die "Wine ${WINE_VERSION} archive is missing a valid executable (wine, wineserver, winepath) or 64-bit component (ntdll.so, winex11.so, kernel32.dll, winepath.exe)"
+    die "Wine ${WINE_VERSION} archive is missing a valid executable (wine, wineserver, winepath) or 64-bit component (ntdll.so, winex11.so, win32u.so, kernel32.dll, winepath.exe)"
 }
 
 # ============================================================
@@ -829,10 +817,12 @@ _save_text() {
     fi
     if [[ ${3:-} == backup && -f $dest ]]; then
         backup=$(mktemp "$dest.bak.XXXXXX")
+        _launcher_backups+=("$backup")
         cp -p "$dest" "$backup"
         info "previous launcher saved to $backup"
     fi
-    tmp=$(mktemp "$dest.XXXXXX")
+    _stage_file "$dest"
+    tmp="$_file_stage/new"
     printf '%s' "$body" > "$tmp"
     chmod "$mode" "$tmp"
     mv -fT -- "$tmp" "$dest"
@@ -885,8 +875,8 @@ try:
 except (error.DisplayError, OSError):
     sys.exit(0)
 root = d.screen().root
-pid_atom, kind_atom, dialog = map(d.intern_atom, (
-    '_NET_WM_PID', '_NET_WM_WINDOW_TYPE', '_NET_WM_WINDOW_TYPE_DIALOG'))
+pid_atom, kind_atom, dialog, transient = map(d.intern_atom, (
+    '_NET_WM_PID', '_NET_WM_WINDOW_TYPE', '_NET_WM_WINDOW_TYPE_DIALOG', 'WM_TRANSIENT_FOR'))
 
 
 def prop(w, atom):
@@ -903,25 +893,45 @@ def is_application(pid):
         return False
 
 
+def covering_owner(child, main, owners, above):
+    fallback = main if main in above else None
+    nearest = None
+    seen = {child}
+    owner = owners[child]
+    while owner in owners:
+        if owner in seen:
+            return fallback  # Ignore cyclic WM_TRANSIENT_FOR chains.
+        seen.add(owner)
+        if nearest is None and owner in above:
+            nearest = owner
+        owner = owners[owner]
+    return nearest or fallback
+
+
 def watch(desktop, pid, main=None):
     root.change_attributes(event_mask=0)
-    popups = set()
+    owners = {}
     last_stack = None
     pending = desktop.query_tree().children
     while True:
         # A resize can queue dozens of ConfigureNotify events. Only new maps
-        # need property lookups. Check stacking once per batch, even on a drag.
+        # and owner changes need lookups. Check stacking once per batch.
         dirty = False
         if not pending:
             events = [d.next_event()]
             events.extend(d.next_event() for _ in range(min(63, d.pending_events())))
             for event in events:
                 w = getattr(event, 'window', None)
+                if event.type == X.PropertyNotify:
+                    if event.atom == transient:
+                        owners.pop(w, None)
+                        pending.append(w)
+                    continue
                 if event.type == X.ConfigureNotify:
                     # A drag changes geometry, but usually leaves the window
                     # immediately below this one (above_sibling) unchanged.
                     position = (w, event.above_sibling)
-                    if position != last_stack and (w == main or w in popups):
+                    if position != last_stack and (w == main or w in owners):
                         dirty = True
                     last_stack = position
                     continue
@@ -929,7 +939,7 @@ def watch(desktop, pid, main=None):
                 if event.type == X.DestroyNotify and w == main:
                     return
                 if event.type in (X.UnmapNotify, X.DestroyNotify):
-                    popups.discard(w)
+                    owners.pop(w, None)
                 elif event.type == X.MapNotify:
                     pending.append(w)
         for w in pending:
@@ -945,31 +955,44 @@ def watch(desktop, pid, main=None):
                     continue
                 # Studio's main window and its dialogs have the same title.
                 if prop(w, kind_atom) == dialog:
-                    if not w.get_wm_transient_for():
+                    # A window may acquire or switch owners after MapNotify.
+                    w.change_attributes(event_mask=X.PropertyChangeMask,
+                                        onerror=error.CatchError(error.BadWindow))
+                    owner = w.get_wm_transient_for()
+                    if not owner:
                         continue
-                    popups.add(w)
+                    owners[w] = owner
                 elif w.get_wm_name() == title and not w.get_wm_transient_for():
                     main = w
                 else:
                     continue
                 dirty = True
             except error.BadWindow:
-                popups.discard(w)
+                owners.pop(w, None)
         pending = []
-        if dirty and main and popups:
-            # XQueryTree returns bottom to top. Keep newer dialogs above
-            # older ones; never focus, click or raise the desktop itself.
+        if dirty and main and owners:
             stack = desktop.query_tree().children
-            if main in stack:
-                for child in reversed(stack[:stack.index(main)]):
-                    if child in popups:
+            if main not in stack:
+                continue
+            # Walk top to bottom. Insert a covered dialog just above its
+            # nearest higher owner. Owners still below it will be inserted
+            # underneath it later, preserving the order of sibling dialogs.
+            above = set()
+            for child in reversed(stack):
+                if child in owners:
+                    sibling = covering_owner(child, main, owners, above)
+                    if sibling:
                         # An unmap can already be queued behind a long drag.
                         try:
-                            if child.get_attributes().map_state == X.IsViewable:
-                                child.configure(sibling=main, stack_mode=X.Above)
+                            if child.get_attributes().map_state != X.IsViewable:
+                                continue
+                            child.configure(sibling=sibling, stack_mode=X.Above,
+                                            onerror=error.CatchError(error.BadWindow))
                         except error.BadWindow:
-                            popups.discard(child)
-                d.flush()
+                            owners.pop(child, None)
+                            continue
+                above.add(child)
+            d.flush()
 
 
 def run():
@@ -1051,6 +1074,8 @@ VIRTUAL_EOF
 
 _write_launchers() {
     _write_dialog_helper
+    # Record the two pipeline destinations in this shell's rollback list.
+    shopt -s lastpipe
     {
     cat << LAUNCHEOF
 #!/usr/bin/env bash
@@ -1207,6 +1232,7 @@ LAUNCHEOF
     _virtual_desktop_launch
     echo "exec \"$WINE_BIN\" \"$STUDIO_EXE\""
     } | _save_launcher "$LAUNCHER_STUDIO"
+    shopt -u lastpipe
 }
 
 _write_prewarm_service() {
@@ -1272,8 +1298,46 @@ WantedBy=default.target
 EOF
 }
 
+# Stages are siblings of the destination: hard links preserve the old inode
+# (including a symlink itself), and the final rename cannot cross filesystems.
+_stage_file() {
+    local dest=$1
+    _file_stage=$(mktemp -d "${dest%/*}/.csp-update.XXXXXXXX")
+    _file_stages+=("$_file_stage")
+    _file_targets+=("$dest")
+    if [[ -e $dest || -L $dest ]]; then
+        ln -PT -- "$dest" "$_file_stage/old"
+    else
+        : > "$_file_stage/absent"
+    fi
+}
+
+_finish_files() {
+    local i stage dest
+    for ((i=${#_file_stages[@]}-1; i>=0; --i)); do
+        stage=${_file_stages[i]} dest=${_file_targets[i]}
+        if (( $1 )); then
+            if [[ -e $stage/old || -L $stage/old ]]; then
+                if [[ ! $stage/old -ef $dest ]] && ! mv -fT -- "$stage/old" "$dest"; then
+                    echo "Could not restore $dest; original saved in $stage/old" >&2
+                    continue
+                fi
+            elif [[ -f $stage/absent && ! -e $stage/new ]]; then
+                rm -f -- "$dest" || echo "Could not roll back $dest" >&2
+            fi
+        fi
+        rm -rf -- "$stage" || echo "Could not clean up $stage" >&2
+    done
+    _file_stages=() _file_targets=()
+}
+
 _copy_patch() {
-    cmp -s "$1" "$2" || cp --remove-destination -- "$1" "$2"
+    local src=$1 dest=$2
+    if cmp -s -- "$src" "$dest"; then return 0; fi
+    _stage_file "$dest"
+    cp -- "$src" "$_file_stage/new"
+    cmp -s -- "$src" "$_file_stage/new" || die "Failed to verify copy of $src"
+    mv -fT -- "$_file_stage/new" "$dest"
 }
 
 # Wine's regedit accepts REGEDIT4 on stdin. Import all settings for this
@@ -1327,7 +1391,11 @@ _install_runtime_patches() {
     ok "dcomp.dll (CLIP STUDIO and Paint font cache, login/store panels)"
     _install_patches
     if (( ! UPDATE_WINE )); then install_cjk_font_fix; fi
-    _runtime_registry | run "$WINE_BIN" regedit /S - || die "could not apply Wine registry settings"
+    _pending_registry=$(_runtime_registry)
+}
+
+_apply_runtime_registry() {
+    run "$WINE_BIN" regedit /S - <<< "$_pending_registry" || die "could not apply Wine registry settings"
 }
 
 _install_patches() {
@@ -1380,10 +1448,10 @@ _install_patches() {
 # regedit or change a prefix here. Mixed pairs fall back to stock GetProp.
 _switch_paint_ui() (
     local -a files=("$WINESERVER_BIN" "$WINE_DIR/lib/wine/x86_64-unix/win32u.so")
-    local -a stock=(64489e62e6faf2e88daedc3d427c001ec59be10a9fd60191db20370636374c82
-                    482238c175dfd1b4734ecea41273c4689f3a6b6fdd8e707176c29346801a0db2)
-    local i file rel backup src target libc stage lock
-    if [[ ! -f $CSP_INSTALL_PATH || $(_detect_installed_wine) != 11.4 ]] || ! _wine_runtime_ready "$WINE_DIR"; then
+    local -a stock=(64489e62e6faf2e88daedc3d427c001ec59be10a9fd60191db20370636374c82 "$STOCK_WIN32U_SHA")
+    local i file rel backup src target libc stage check=''
+    if [[ $PAINT_UI == --restore-ui ]]; then check=restore; fi
+    if [[ ! -f $CSP_INSTALL_PATH || $(_detect_installed_wine) != 11.4 ]] || ! _wine_runtime_ready "$WINE_DIR" "$check"; then
         die 'Paint UI patch requires an existing installation with bundled Wine 11.4.'
     fi
     if [[ $PAINT_UI == --paint-ui ]]; then
@@ -1393,8 +1461,6 @@ _switch_paint_ui() (
         fi
     fi
     if (( ! DRY_RUN )); then
-        exec {lock}<"$WINE_DIR"
-        flock -x "$lock"
         stage=$(mktemp -d "$WINE_DIR/.paint-ui.XXXXXXXX")
         trap 'rm -rf -- "$stage"' EXIT
     fi
@@ -1402,12 +1468,21 @@ _switch_paint_ui() (
         file=${files[i]}
         rel="patches/paint-ui/${file##*/}"
         backup="$file.csp-stock"
-        [[ -f $file && ! -L $file && -x $file ]] || die "Expected a regular Wine executable: $file"
         if [[ -e $backup || -L $backup ]]; then
             if [[ ! -f $backup || -L $backup ]] || ! _sha256_matches "$backup" "${stock[i]}"; then
                 die "Invalid original Wine backup: $backup"
             fi
         fi
+        if [[ $check == restore && $i == 1 && -f $backup && ! -L $file && ( ! -e $file || ( -f $file && ! -s $file ) ) ]]; then
+            info "Restoring missing or empty $file from verified backup"
+            if (( ! DRY_RUN )); then
+                install -m755 -- "$backup" "$stage/$i"
+                _sha256_matches "$stage/$i" "${stock[i]}" || die "Invalid copy: $backup"
+                : > "$stage/$i.repair"
+            fi
+            continue
+        fi
+        [[ -f $file && ! -L $file && -x $file ]] || die "Expected a regular Wine executable: $file"
         if ! _sha256_matches "$file" "${stock[i]}"; then
             _sha256_matches "$file" "${ASSET_SHA256[$rel]}" || die "Refusing to overwrite a custom Wine file: $file"
             [[ -f $backup ]] || die "Missing original Wine backup: $backup"
@@ -1432,6 +1507,10 @@ _switch_paint_ui() (
         [[ -f $stage/$i ]] || continue
         file=${files[i]}
         backup="$file.csp-stock"
+        if [[ -e $stage/$i.repair ]]; then
+            [[ ! -L $file && ( ! -e $file || ( -f $file && ! -s $file ) ) ]] || die "Wine file changed: $file"
+            continue
+        fi
         cmp -s "$stage/$i.previous" "$file" || die "Wine file changed: $file"
         if [[ ! -e $backup ]]; then
             _sha256_matches "$stage/$i.previous" "${stock[i]}" || die "Wine file changed: $file"
@@ -1452,15 +1531,41 @@ _switch_paint_ui() (
 # DXVK uses private interfaces between its DLLs. Require the matching 3.1.1
 # pair, and install only alongside Paint. The system32 files stay untouched.
 PAINT_DXGI_SHA=5832899d5b7e028a162f4cae64bcfd4088452fb60eb65f8fa321f57153c8d26a
+_check_dxvk_pair() {
+    local dir=${CSP_INSTALL_PATH%/*}
+    shopt -s nullglob
+    local -a d3d=("$dir"/[dD]3[dD]11.[dD][lL][lL])
+    local -a sys_dxgi=("$SYS32"/[dD][xX][gG][iI].[dD][lL][lL]) sys_d3d=("$SYS32"/[dD]3[dD]11.[dD][lL][lL])
+    shopt -u nullglob
+    (( ! ${#d3d[@]} )) || die "Conflicting local DLL: ${d3d[0]}"
+    if (( ${#sys_dxgi[@]} != 1 || ${#sys_d3d[@]} != 1 )) || [[ ! -f ${sys_dxgi[0]} || ! -f ${sys_d3d[0]} ]] ||
+        ! _sha256_matches "${sys_dxgi[0]}" e3c1178eb7f0dd59f91bcfcc257549e5b9cfdb5e8508719293de7f8704f53160 ||
+        ! _sha256_matches "${sys_d3d[0]}" 0a203b6255c893430f0a8461c618962df04e62aa41538d5a875b21868317cf9f; then
+        die 'Paint idle mode requires the original DXVK 3.1.1 x64 dxgi.dll and d3d11.dll. Use --restore-idle first.'
+    fi
+}
+
+_check_paint_idle() {
+    local dxgi libraries=("${CSP_INSTALL_PATH%/*}"/[dD][xX][gG][iI].[dD][lL][lL])
+    for dxgi in "${libraries[@]}"; do
+        if [[ -f $dxgi ]] && _sha256_matches "$dxgi" "$PAINT_DXGI_SHA"; then
+            if [[ -L $dxgi ]] || (( ${#libraries[@]} > 1 )); then
+                die "Resolve duplicate or symlinked DXGI files in ${CSP_INSTALL_PATH%/*} before reinstalling."
+            fi
+            if [[ $1 == reinstall ]]; then
+                die 'Run --restore-idle before reinstalling. A full install can change DXVK versions.'
+            fi
+            _check_dxvk_pair
+        fi
+    done
+}
+
 _switch_paint_idle() {
-    local dir=${CSP_INSTALL_PATH%/*} src="$SCRIPT_DIR/patches/paint-idle/dxgi.dll" lock target
+    local dir=${CSP_INSTALL_PATH%/*} src="$SCRIPT_DIR/patches/paint-idle/dxgi.dll" target
     [[ -d $dir && ! -L $dir ]] || die 'Paint directory missing or symlinked.'
-    exec {lock}<"$dir"
-    flock -x "$lock"
     # Wine resolves names case-insensitively. Refuse ambiguous directories.
     shopt -s nullglob
-    local -a existing=("$dir"/[dD][xX][gG][iI].[dD][lL][lL]) d3d=("$dir"/[dD]3[dD]11.[dD][lL][lL])
-    local -a sys_dxgi=("$SYS32"/[dD][xX][gG][iI].[dD][lL][lL]) sys_d3d=("$SYS32"/[dD]3[dD]11.[dD][lL][lL])
+    local -a existing=("$dir"/[dD][xX][gG][iI].[dD][lL][lL])
     (( ${#existing[@]} <= 1 )) || die "Multiple local DXGI libraries in $dir"
     target=${existing[0]:-"$dir/dxgi.dll"}
     if [[ -e $target || -L $target ]]; then
@@ -1478,24 +1583,68 @@ _switch_paint_idle() {
     fi
     grep -Fq 'dxgi,*dxgi,d3d11,d3d10core=b"' "$LAUNCH_SCRIPT" ||
         die 'Run --update first to enable WineD3D with a Paint-local DXGI library.'
-    (( ! ${#d3d[@]} )) || die "Conflicting local DLL: ${d3d[0]}"
-    if (( ${#sys_dxgi[@]} != 1 || ${#sys_d3d[@]} != 1 )) || [[ ! -f ${sys_dxgi[0]} || ! -f ${sys_d3d[0]} ]] ||
-        ! _sha256_matches "${sys_dxgi[0]}" e3c1178eb7f0dd59f91bcfcc257549e5b9cfdb5e8508719293de7f8704f53160 ||
-        ! _sha256_matches "${sys_d3d[0]}" 0a203b6255c893430f0a8461c618962df04e62aa41538d5a875b21868317cf9f; then
-        die 'Paint idle mode requires the original DXVK 3.1.1 x64 dxgi.dll and d3d11.dll.'
-    fi
+    _check_dxvk_pair
     if [[ $SCRIPT_DIR == "$DOWNLOAD_DIR" || ! -f $src ]] || ! _sha256_matches "$src" "$PAINT_DXGI_SHA"; then
         die 'Run --paint-idle from a checkout containing the verified DXGI build and licenses.'
     fi
     if (( ! DRY_RUN )) && [[ ! -e $target ]]; then
         _idle_stage=$(mktemp "$dir/.paint-idle.XXXXXXXX")
-        trap 'rm -f -- "$_idle_stage"' EXIT
         install -m644 -- "$src" "$_idle_stage"
         _sha256_matches "$_idle_stage" "$PAINT_DXGI_SHA" || die 'DXGI copy failed verification.'
         ln -T -- "$_idle_stage" "$target"
     fi
     ok "--paint-idle: $target"
 }
+
+# Keep standalone scripts self-contained. Check both the spelling of the
+# prefix (including a link inside the tree) and its resolved destination.
+_protect_prefix() {
+    local root prefix mode
+    for mode in -ms -m; do
+        root=$(realpath "$mode" -- "$1") || die "Cannot resolve $1"
+        prefix=$(realpath "$mode" -- "$2") || die "Cannot resolve $2"
+        if [[ $prefix == "$root" || $prefix == "$root/"* ]]; then
+            die "Unsafe WINEPREFIX inside $1: $2. Move the prefix outside CSPenguin's managed directories first."
+        fi
+    done
+    # An earlier install may have used a different WINEPREFIX. Refuse to
+    # discard even an unregistered Wine tree, regardless of today's shell.
+    if [[ -d $1 ]]; then
+        local nested
+        nested=$(find -H "$1" -name drive_c -print -quit) || die "Cannot check $1 for Wine prefixes"
+        [[ -z $nested ]] || die "Unsafe WINEPREFIX inside $1: ${nested%/*}. Move it outside CSPenguin's managed directories first."
+    fi
+}
+
+_lock_directory() {
+    local fd
+    exec {fd}<"$1"
+    flock -n -x "$fd" || die "Another CSPenguin operation is using $1"
+    _locks+=("$fd")
+}
+
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+if [[ -z $PAINT_UI ]]; then
+    _protect_prefix "$LAUNCHER_DIR" "$WINEPREFIX"
+    _protect_prefix "$DOWNLOAD_DIR" "$WINEPREFIX"
+fi
+if (( ! DRY_RUN )); then
+    if [[ -z $PAINT_UI ]]; then mkdir -p "$LAUNCHER_DIR"; fi
+    if [[ -d $LAUNCHER_DIR ]]; then _lock_directory "$LAUNCHER_DIR"; fi
+    if [[ -d $WINEPREFIX ]]; then _lock_directory "$WINEPREFIX"; fi
+    if [[ $PAINT_UI != --restore-idle && $PAINT_UI != --restore-ui ]]; then
+        mkdir -p "$DOWNLOAD_DIR"
+        LOG_FILE="$DOWNLOAD_DIR/csp-install.log"
+        echo "CSPenguin-Installer > $(date)" > "$LOG_FILE"
+    fi
+fi
+_new_prefix=0
+if [[ ! -e $WINEPREFIX/drive_c && ! -e $WINEPREFIX/user.reg && ! -e $WINEPREFIX/system.reg ]]; then
+    _new_prefix=1
+fi
 
 if [[ $PAINT_UI == --paint-idle || $PAINT_UI == --restore-idle ]]; then
     if (( DRY_RUN )); then info 'Dry run; no files will change.'; fi
@@ -1554,6 +1703,7 @@ fi
 if (( UPDATE_ONLY || UPDATE_WINE )) && [[ ! -f "$CSP_INSTALL_PATH" ]]; then
     die "CSP not found at $CSP_INSTALL_PATH — check WINEPREFIX or run a full install first"
 fi
+if (( UPDATE_ONLY || UPDATE_WINE )); then _check_paint_idle update; fi
 
 # ============================================================
 # --update-wine / -w : install the supported Wine runtime without reinstalling CSP
@@ -1625,26 +1775,23 @@ if [[ $UPDATE_WINE -eq 1 ]]; then
         _extract_wine "$_wine_tar"
         _bundle_freetype
 
+        export PATH="$WINE_DIR/bin:$PATH"
+        export WINEPREFIX WINEARCH WINESERVER="$WINESERVER_BIN"
+        _install_runtime_patches
+        _write_launchers
+        info "launcher scripts regenerated"
+
         # Keep an existing opt-in pre-warm service pointed at the new runtime.
         _prewarm_service="$HOME/.config/systemd/user/csp-wineserver.service"
         if [[ -f "$_prewarm_service" ]]; then
-            _prewarm_enabled=0
-            systemctl --user is-enabled csp-wineserver.service &>/dev/null && _prewarm_enabled=1
             _write_prewarm_service
-            systemctl --user daemon-reload 2>/dev/null || warn "could not reload wineserver service"
-            if [[ $_prewarm_enabled -eq 1 ]]; then
-                systemctl --user restart csp-wineserver.service 2>/dev/null \
-                    || warn "could not restart wineserver service"
-            fi
         fi
-
-        export PATH="$WINE_DIR/bin:$PATH"
-        export WINEPREFIX WINEARCH WINESERVER="$WINESERVER_BIN"
-
-        _install_runtime_patches
-
-        _write_launchers
-        info "launcher scripts regenerated"
+        _check_paint_idle update
+        _apply_runtime_registry
+        _committed=1
+        if [[ -f $_prewarm_service ]]; then
+            systemctl --user daemon-reload 2>/dev/null || warn "could not reload wineserver service"
+        fi
 
         _old_wine_dir="$LAUNCHER_DIR/wine-${_current_wine}"
         if [[ -d "$_old_wine_dir" && "$_old_wine_dir" != "$WINE_DIR" ]]; then
@@ -1691,21 +1838,14 @@ if [[ $UPDATE_ONLY -eq 1 ]]; then
         _ensure_dxvk_config
         _install_gecko
         _install_runtime_patches
-        ok "registry + dxvk.conf"
+        _check_paint_idle update
+        ok "patches + dxvk.conf"
     fi
 fi
 
 if [[ $UPDATE_ONLY -eq 0 ]]; then
 
-_paint_libraries=("${CSP_INSTALL_PATH%/*}"/[dD][xX][gG][iI].[dD][lL][lL])
-for _dxgi in "${_paint_libraries[@]}"; do
-    if [[ -f $_dxgi ]] && _sha256_matches "$_dxgi" "$PAINT_DXGI_SHA"; then
-        if [[ -L $_dxgi ]] || (( ${#_paint_libraries[@]} > 1 )); then
-            die "Resolve duplicate or symlinked DXGI files in ${CSP_INSTALL_PATH%/*} before reinstalling."
-        fi
-        die 'Run --restore-idle before reinstalling. A full install can change DXVK versions.'
-    fi
-done
+_check_paint_idle reinstall
 
 # banner + version select
 
@@ -1924,6 +2064,10 @@ step "wine prefix"
 info "setting up a fresh Wine environment for CSP."
 if [[ $DRY_RUN -eq 0 ]]; then
     export WINEPREFIX WINEARCH WINESERVER="$WINESERVER_BIN"
+    if [[ ! -d $WINEPREFIX ]]; then
+        mkdir -p "$WINEPREFIX"
+        _lock_directory "$WINEPREFIX"
+    fi
     "$WINESERVER_BIN" -k 2>/dev/null || true
     _started_prefix=1
 fi
@@ -1950,6 +2094,7 @@ else
         ok "winetricks packages (already installed)"
     else
         [[ " ${_wt_needed[*]} " == *" dotnet48 "* ]] && warn "this can take 10-30 min, go pet a cat!"
+        _check_paint_idle reinstall
         wait_for "${_wt_needed[*]}" env WINEDEBUG=-all "$WINETRICKS_BIN" -q "${_wt_needed[@]}"
     fi
 fi
@@ -1960,6 +2105,8 @@ _install_gecko
 if [[ $DRY_RUN -eq 0 ]]; then
     _ensure_dxvk_config
     _install_runtime_patches
+    # The full Windows installer needs these settings before setup.
+    _apply_runtime_registry
 fi
 ok "windows version: win10"
 ok "dll overrides + dxvk.conf"
@@ -2345,11 +2492,16 @@ else
     printf '  %b│%b   ' "$TEAL" "$RESET" || true
     read -rp "enable wineserver pre-warm? [Y/n] " _prewarm </dev/tty
 fi
+if (( ! DRY_RUN )); then
+    if [[ ${_prewarm,,} != n ]]; then _write_prewarm_service; fi
+    # On updates import overrides only after all file generation succeeded.
+    if (( UPDATE_ONLY )); then _apply_runtime_registry; fi
+    _committed=1
+fi
 if [[ "${_prewarm,,}" != "n" ]]; then
     if [[ $DRY_RUN -eq 1 ]]; then
         ok "wineserver service (dry run)"
     else
-        _write_prewarm_service
         # Avoid reloading all user units if the enabled service is current.
         # A failed previous reload or a changed drop-in still needs attention.
         if (( UPDATE_ONLY )) && [[ $(systemctl --user show csp-wineserver.service -p NeedDaemonReload --value 2>/dev/null) == no ]] &&
@@ -2382,7 +2534,7 @@ echo -e "  app menu, or launch via terminal:"
 echo -e "  ${DIM}$LAUNCH_SCRIPT${RESET}"
 echo ""
 echo -e "  ${AMBER}tips${RESET}"
-echo -e "    ${DIM}pen pressure${RESET}  Preferences > Tablet > mouse mode"
+echo -e "    ${DIM}pen pressure${RESET}  Preferences > Tablet > Wintab; check visibility with bash debug.sh --tablet"
 echo -e "    ${DIM}hidpi${RESET}         Configure Wine for Paint > Graphics > DPI"
 echo -e "    ${DIM}brush lag${RESET}     switch the Tool Group dock to Brush Size while drawing"
 echo -e "    ${DIM}thumbnails${RESET}    enable in file manager preview settings"

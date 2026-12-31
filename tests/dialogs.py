@@ -100,6 +100,37 @@ def probe():
         nested = window(owner=modal)
         main.configure(stack_mode=X.Above)
         expect_stack([tool, orphan, foreign, main, modal, nested])
+        # Only the nested dialog slipped behind Paint. Raising it just above
+        # Paint would leave it covered by its own parent.
+        nested.configure(sibling=main, stack_mode=X.Below)
+        expect_stack([tool, orphan, foreign, main, modal, nested])
+        # Both descendants are above Paint but below modal. Keep the
+        # independent dialog on top and the grandchild above its parent.
+        d.grab_server()
+        other = window(owner=main)
+        leaf = window(owner=nested)
+        nested.configure(sibling=modal, stack_mode=X.Below)
+        leaf.configure(sibling=modal, stack_mode=X.Below)
+        d.ungrab_server()
+        expect_stack([tool, orphan, foreign, main, modal, nested, leaf, other])
+        # Update a mapped dialog without a ConfigureNotify or a second map.
+        leaf.set_wm_transient_for(other)
+        expect_stack([tool, orphan, foreign, main, modal, nested, other, leaf])
+        leaf.set_wm_transient_for(nested)
+        leaf.configure(sibling=main, stack_mode=X.Below)
+        expect_stack([tool, orphan, foreign, main, modal, nested, leaf, other])
+        leaf.destroy()
+        other.destroy()
+        # Cyclic owner hints must neither reorder the pair nor stall repairs.
+        d.grab_server()
+        first = window(owner=main)
+        second = window(owner=first)
+        first.set_wm_transient_for(second)
+        modal.configure(stack_mode=X.Above)
+        d.ungrab_server()
+        expect_stack([tool, orphan, foreign, main, first, second, modal, nested])
+        first.destroy()
+        second.destroy()
         # A restack can follow a sequence of position-only changes.
         for x in range(8):
             main.configure(x=x)
