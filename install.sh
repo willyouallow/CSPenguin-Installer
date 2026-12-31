@@ -167,12 +167,12 @@ run() {
 }
 
 # Standalone installs must use the same patch set as this checkout.
-ASSET_REV=7d9519a8afb3df3eeddbf0cd2beafce46cb6d4f3
+ASSET_REV=1d171b2a0d77b8ec1d3b1a45153e446a19ea6cd6
 GH_RAW="https://raw.githubusercontent.com/$REPO/$ASSET_REV"
 
 # SHA-256 of the blobs at ASSET_REV. --update can also repair Wine 10.20.
 declare -A ASSET_SHA256=(
-    [patches/dcomp/dcomp.dll]=27e4cdbcd82f0aa8f874782d6abcab22d6466e9b06535df921448f3c56df2995
+    [patches/dcomp/dcomp.dll]=212ea7837c9233f924810a3902563390a6282cc5bf11bf7dc0fac1d49a0cea05
     [patches/dcomp/libwinpthread-1.dll]=6d1cc25ce73fbc57c14abab949d4a76c6994335d7287caa2790488bef922d676
     [patches/fonts/wqy-microhei.ttc]=e4bca8df123ce01b104780f576ea1a58b9a5ff1662a91124b6d3180cb6c88212
     [patches/paint-ui/wineserver]=25aaaa598108edc2db0041c51a4327e22281d1586d8c75bdca57731fe4eac6f1
@@ -839,7 +839,7 @@ _save_text() {
 _save_launcher() { _save_text "$1" 755 backup; }
 
 # Wine virtual desktops manage their own child windows. The host compositor
-# cannot restack a modal dialog that Paint has covered with its main window.
+# cannot restack a modal dialog covered by the main application window.
 _write_dialog_helper() {
     _save_launcher "$LAUNCHER_DIR/csp-dialogs.py" <<'PYEOF'
 #!/usr/bin/env python3
@@ -847,11 +847,16 @@ import fcntl
 import os
 import sys
 
-# Wine may forward a second launch to the running Paint. Only one helper
-# should load Xlib. Wait in the background so either launcher can outlive
-# the other; the launcher stops its own helper when Wine exits.
+exe = os.fsencode(os.path.realpath(sys.argv[1]))
+studio = os.path.basename(exe).lower() == b'clipstudio.exe'
+app_class = 'clipstudio.exe' if studio else 'clipstudiopaint.exe'
+title = 'CLIP STUDIO' if studio else 'CLIP STUDIO PAINT'
+
+# One watcher per application. Studio and Paint can share a Wine desktop.
+# Keep the Paint lock compatible with existing launchers during an update.
 try:
-    guard = open(__file__, 'rb')
+    lock = os.path.join(os.path.dirname(__file__), 'clipstudio-launch.sh') if studio else __file__
+    guard = open(lock, 'rb')
     fcntl.flock(guard, fcntl.LOCK_EX)
 except OSError:
     pass  # File locking is optional on network home directories.
@@ -861,7 +866,6 @@ try:
 except ImportError:
     sys.exit(0)  # Optional; the launcher also works without python-xlib.
 
-exe = os.fsencode(os.path.realpath(sys.argv[1]))
 try:
     d = display.Display()
 except (error.DisplayError, OSError):
@@ -876,8 +880,8 @@ def prop(w, atom):
     return p.value[0] if p and len(p.value) else None
 
 
-def is_paint(pid):
-    # Wine 11 may start Paint through start.exe, so $! can be a different PID.
+def is_application(pid):
+    # Wine 11 may use start.exe, so $! can be a different PID.
     try:
         with open(f'/proc/{pid}/maps', 'rb') as maps:
             return any(line.endswith(b' ' + exe + b'\n') for line in maps)
@@ -919,9 +923,12 @@ def watch(desktop, pid):
             try:
                 if prop(w, pid_atom) != pid or w.get_attributes().map_state != X.IsViewable:
                     continue
-                if prop(w, kind_atom) == dialog and w.get_wm_transient_for():
+                # Studio's main window and its dialogs have the same title.
+                if prop(w, kind_atom) == dialog:
+                    if not w.get_wm_transient_for():
+                        continue
                     popups.add(w)
-                elif w.get_wm_name() == 'CLIP STUDIO PAINT':
+                elif w.get_wm_name() == title and not w.get_wm_transient_for():
                     main = w
                 else:
                     continue
@@ -963,14 +970,14 @@ def run():
                 desktops.add(w)
                 w.change_attributes(event_mask=X.SubstructureNotifyMask)
                 pending.extend(w.query_tree().children)
-            elif cls == 'clipstudiopaint.exe':
+            elif cls == app_class:
                 parent = w.query_tree().parent
                 pid = prop(w, pid_atom)
-                if not pid or not is_paint(pid):
+                if not pid or not is_application(pid):
                     continue
                 # After winecfg switches to native windows, user.reg may be
-                # stale and the WM may already have put Paint inside a frame.
-                if parent not in desktops and w.get_wm_name() == 'CLIP STUDIO PAINT':
+                # stale and the WM may already have put the app inside a frame.
+                if parent not in desktops and w.get_wm_name() == title:
                     return
                 if parent in desktops:
                     for other in desktops - {parent}:
@@ -987,6 +994,27 @@ try:
 except (error.ConnectionClosedError, error.BadWindow):
     pass
 PYEOF
+}
+
+_virtual_desktop_launch() {
+    cat << 'VIRTUAL_EOF'
+if [[ -z ${DISPLAY:-} || ${CSP_WINDOW_FIXES:-1} == 0 ]]; then
+    exec "$wine_bin" "$CSP_EXE" "${args[@]}"
+fi
+# Shell Folders also has a value named Desktop. Only Wine's Explorer key
+# enables the virtual desktop, where the compositor cannot see child windows.
+if [[ -r $DIALOG_HELPER ]] && command -v python3 >/dev/null && awk '
+    /^\[/ { explorer = $1 == "[Software\\\\Wine\\\\Explorer]" }
+    explorer && /^"Desktop"=".+"$/ { found = 1; exit }
+    END { exit !found }
+' "$WINEPREFIX/user.reg" 2>/dev/null; then
+    python3 -I "$DIALOG_HELPER" "$CSP_EXE" &
+    watcher=$!
+    trap 'kill "$watcher" 2>/dev/null || true' EXIT
+    "$wine_bin" "$CSP_EXE" "${args[@]}"
+    exit $?
+fi
+VIRTUAL_EOF
 }
 
 _write_launchers() {
@@ -1067,22 +1095,9 @@ if (( $# )); then
     fi
 fi
 
-if [[ -z ${DISPLAY:-} || ${CSP_WINDOW_FIXES:-1} == 0 ]]; then
-    exec "$wine_bin" "$CSP_EXE" "${args[@]}"
-fi
-# Shell Folders also has a value named Desktop. Only Wine's Explorer key
-# enables the virtual desktop, where the compositor cannot see Paint.
-if [[ -r $DIALOG_HELPER ]] && command -v python3 >/dev/null && awk '
-    /^\[/ { explorer = $1 == "[Software\\\\Wine\\\\Explorer]" }
-    explorer && /^"Desktop"=".+"$/ { found = 1; exit }
-    END { exit !found }
-' "$WINEPREFIX/user.reg" 2>/dev/null; then
-    python3 -I "$DIALOG_HELPER" "$CSP_EXE" &
-    watcher=$!
-    trap 'kill "$watcher" 2>/dev/null || true' EXIT
-    "$wine_bin" "$CSP_EXE" "${args[@]}"
-    exit $?
-fi
+LAUNCHBODY
+    _virtual_desktop_launch
+    cat << 'LAUNCHBODY'
 
 # Some XWayland bridges (including xwayland-satellite) do not expose
 # _NET_CLIENT_LIST. Never start a polling loop on those displays.
@@ -1133,7 +1148,8 @@ wait "$WINE_PID"
 LAUNCHBODY
     } | _save_launcher "$LAUNCH_SCRIPT"
 
-    _save_launcher "$LAUNCHER_STUDIO" << LAUNCHEOF
+    {
+    cat << LAUNCHEOF
 #!/usr/bin/env bash
 export LD_LIBRARY_PATH="$FREETYPE_DIR/lib64:$FREETYPE_DIR/lib32\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
 export PATH="$WINE_DIR/bin:\$PATH"
@@ -1150,8 +1166,14 @@ export __GL_SHADER_DISK_CACHE=1
 export __GL_SHADER_DISK_CACHE_PATH="$WINEPREFIX"
 export RADV_PERFTEST=gpl
 export WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox --disable-gpu-compositing --disable-gpu-vsync --in-process-gpu --disable-renderer-accessibility --disable-extensions --disable-component-extensions-with-background-pages --disk-cache-size=33554432 --disable-features=msEdgeSidebar"
-exec "$WINE_BIN" "$STUDIO_EXE"
+CSP_EXE="$STUDIO_EXE"
+DIALOG_HELPER="$LAUNCHER_DIR/csp-dialogs.py"
+wine_bin="$WINE_BIN"
+args=()
 LAUNCHEOF
+    _virtual_desktop_launch
+    echo "exec \"$WINE_BIN\" \"$STUDIO_EXE\""
+    } | _save_launcher "$LAUNCHER_STUDIO"
 }
 
 _write_prewarm_service() {
@@ -1269,7 +1291,7 @@ _install_runtime_patches() {
     _copy_patch "$dcomp" "$LAUNCHER_DIR/dcomp.dll"
     _copy_patch "$dcomp" "$SYS32/dcomp.dll"
     _copy_patch "$pthread" "$SYS32/libwinpthread-1.dll"
-    ok "dcomp.dll (Paint font cache and login/store panels)"
+    ok "dcomp.dll (CLIP STUDIO and Paint font cache, login/store panels)"
     _install_patches
     if (( ! UPDATE_WINE )); then install_cjk_font_fix; fi
     _runtime_registry | run "$WINE_BIN" regedit /S - || die "could not apply Wine registry settings"
@@ -1848,7 +1870,7 @@ ok "windows version: win10"
 ok "dll overrides + dxvk.conf"
 
 if [[ $DRY_RUN -eq 1 ]]; then
-    ok "dcomp.dll (Paint font cache and login/store panels)"
+    ok "dcomp.dll (CLIP STUDIO and Paint font cache, login/store panels)"
     ok "mfplat + winegstreamer (video export)"
     ok "CJK font: WenQuanYi Micro Hei (dry run)"
 fi

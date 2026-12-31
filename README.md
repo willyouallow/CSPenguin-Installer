@@ -1,6 +1,6 @@
 # CSPenguin-Installer
 
-**Install and run Clip Studio Paint on Linux with Wine.** This community fork of [CSPenguin](https://github.com/parka6060/CSPenguin-Installer) sets up a dedicated Wine environment, adds app shortcuts and lets you open `.clip` drawings from your file manager.
+**Install and run CLIP STUDIO and Clip Studio Paint on Linux with Wine.** This community fork of [CSPenguin](https://github.com/parka6060/CSPenguin-Installer) sets up a dedicated Wine environment, adds app shortcuts and lets you open `.clip` drawings from your file manager.
 
 [Install](#install) · [Update an existing installation](#updating) · [Test results](docs/upstream-issues.md#what-we-checked-in-this-fork) · [Report an issue](https://github.com/willyouallow/CSPenguin-Installer/issues)
 
@@ -10,16 +10,19 @@ Both installers support **CSP 4.x and 5.x**, bundle **Wine 11.4** and include DX
 
 | What you do | [Original · parka6060](https://github.com/parka6060/CSPenguin-Installer/tree/868d022adfdc3740449241f4721debbf4b1b1426) | This fork · willyouallow |
 | :--- | :--- | :--- |
+| **Start CLIP STUDIO** (Projects & Materials) | Standard DirectWrite font lookups | [Reuses the full font list](#clip-studio-startup) while the manager is open |
 | **Start Paint** | Lightweight CJK font | Same font + [reuse of the full font list](#startup-and-brushes) |
 | **Switch from eraser to brush** | Standard Wine window queries | [Optional cache](#faster-tool-switching) with Tool Group visible |
 | **Open several drawings** | One file per launcher call | **All selected files** open as tabs |
 | **Open another file** | Scans material databases on each launch | **Skips the scan**; optional preload at login |
 | **Generate a `.clip` thumbnail** | 10.3 ms | **3.3 ms** · [same pixels](docs/upstream-issues.md#original-vs-fork-thumbnail-test) |
-| **Find a hidden Save As dialog** | Standard Wine window stacking | [Raises covered dialogs](#windows-and-menus) in a Wine desktop with Python Xlib |
+| **Find a hidden dialog** | Standard Wine window stacking | [Raises covered dialogs](#windows-and-menus) in CLIP STUDIO and Paint on a Wine desktop with Python Xlib |
 | **Switch renderer** | DXVK by default | DXVK + [WineD3D shortcut](#startup-and-brushes) for one session |
 | **Update custom settings** | Rewrites `dxvk.conf` and launchers | **Keeps `dxvk.conf`** and backs up changed launchers |
 | **Repair the same Wine version** | Offers a configuration update or reinstall | [Restores missing Wine components](#updating-wine) without reinstalling Paint |
 | **Verify downloads** | SHA-256 for Gecko | Also checks Wine, downloaded patches, the font and thumbnailer |
+
+**CLIP STUDIO startup:** in [offline tests of the manager](docs/upstream-issues.md#clip-studio-manager-startup), enabling this fork’s font cache cut the median time to the sidebar from **32.6 to 16.5 s** on Intel HD 630 and **30.1 to 14.8 s** on a GTX 1050 Ti. Material previews took about the same time to load after opening the section.
 
 **Paint startup:** in [separate tests of this fork](docs/upstream-issues.md#paint-startup-with-directwrite), enabling the font cache cut the median time to the workspace from **52.0 to 26.0 s**. With a 4096 × 3072 PNG, time to the first stroke fell from **48.3 to 32.1 s**. The thumbnail row above compares the two repositories directly.
 
@@ -106,7 +109,9 @@ Wine repair refreshes the launcher scripts. To add the WineD3D and Wine configur
 
 Use **Configure Wine for Paint** in the application shortcut menu or run `~/.local/share/cspenguin/csp-launch.sh --winecfg`. This opens the bundled Wine configuration for the Paint prefix, including Graphics and DPI settings.
 
-If a tiling compositor splits Paint and its popups into separate tiles, try **Graphics → Emulate a virtual desktop** in that configuration. Close Paint and CLIP STUDIO before switching. Wine then manages the menus and dialogs inside one window. With a Wine virtual desktop and Python Xlib installed (`python3-xlib` on Fedora/Debian or `python-xlib` on Arch), the launcher restores covered Paint dialogs above their parent without clicking or selecting anything. To disable the launcher's window workarounds for one run, set `CSP_WINDOW_FIXES=0`.
+If a tiling compositor splits Paint and its popups into separate tiles, try **Graphics → Emulate a virtual desktop** in that configuration. Close Paint and CLIP STUDIO before switching. Wine then manages the menus and dialogs inside one window.
+
+**Dimmed CLIP STUDIO window:** a dialog can slip behind the main window and block input. With a Wine virtual desktop and Python Xlib installed (`python3-xlib` on Fedora/Debian or `python-xlib` on Arch), the CLIP STUDIO and Paint shortcuts bring covered dialogs back into view. The helper never clicks a button or chooses a response. If a notice reappears, dismiss it again. Set `CSP_WINDOW_FIXES=0` to disable the window workarounds for one launch.
 
 When you open another drawing, the launcher shares the dialog watcher for that installation. In separate-window mode, the new launcher's X11 fullscreen workaround skips windows that were already open.
 
@@ -130,12 +135,24 @@ This will migrate any old rules previous versions created and apply the current 
 4. DXVK + VKD3D
 5. WebView2 Runtime (silent standalone installer). Reinstalling CSP reuses the registered runtime if its matching executable exists.
 6. Wine Gecko (the MSHTML/IE engine) installed into the prefix, so any IE-based UI renders instead of showing a blank/grey page
-7. `dcomp.dll` for WebView2 panels and Paint’s font cache, plus `libwinpthread-1.dll` for compatibility
+7. `dcomp.dll` for WebView2 panels and font caching in CLIP STUDIO and Paint, plus `libwinpthread-1.dll` for compatibility
 8. mfplat/mfreadwrite/winegstreamer patches for timelapse/video export
 9. `.clip` file thumbnails via a native thumbnailer binary (must be enabled in your file manager — on Dolphin/KDE: _Configure Dolphin → Interface → Previews_ → tick "Clip Studio Paint File", then restart Dolphin)
 10. `.clip` file association so double-clicking opens CSP
 11. KDE window rules (KDE only) so ribbon bar dropdowns appear on top of CSP instead of behind it. If this doesn't apply properly you can right click your CSP icon in your taskbar or set up window rules yourself!
 12. An optional wineserver service that caches Paint and brush data at login. The launcher skips the library scan when opening a drawing.
+
+## CLIP STUDIO startup
+
+The **CLIP STUDIO** shortcut starts the manager for Projects and Manage Materials. [Update the installation](#updating) to enable font caching there. Each process keeps its own list in memory. Restart the manager to pick up newly installed fonts. To test one launch without caching, close the manager and run:
+
+```bash
+CSP_FONT_CACHE=0 ~/.local/share/cspenguin/clipstudio-launch.sh
+```
+
+If Home stays gray after you close a notification, open **Projects**, then return to **Home**. This restored the offline page in our NVIDIA test. For a dimmed window that ignores clicks, see [Windows and menus](#windows-and-menus).
+
+The optional `--paint-ui` patch below applies only to Paint. CLIP STUDIO does not need it.
 
 ## Faster tool switching
 

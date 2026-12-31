@@ -45,6 +45,7 @@ launcher="$XDG_DATA_HOME/cspenguin"
 runtime="$launcher/wine-11.4"
 sys32="$WINEPREFIX/drive_c/windows/system32"
 csp="$WINEPREFIX/drive_c/Program Files/CELSYS/CLIP STUDIO 1.5/CLIP STUDIO PAINT/CLIPStudioPaint.exe"
+studio="${csp%/CLIP STUDIO PAINT/*}/CLIP STUDIO/CLIPStudio.exe"
 ft="$runtime/lib/freetype2-2.13.2"
 mkdir -p "$runtime/bin" "$ft"/{lib32,lib64} "$runtime/lib/wine/"x86_64-{windows,unix} \
     "$sys32/gecko/2.47.4/wine_gecko" "${csp%/*}" "$HOME/.local/bin" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME/csp-install"
@@ -64,7 +65,7 @@ if [[ $1 == regedit ]]; then
     cat > "$HOME/import.reg"
     exit "${IMPORT_STATUS:-0}"
 fi
-if [[ $1 == *CLIPStudioPaint.exe ]]; then
+if [[ $1 == *CLIPStudioPaint.exe || $1 == *CLIPStudio.exe ]]; then
     printf '%s' "${WINEDLLOVERRIDES:-}" > "$HOME/overrides"
     [[ $LD_LIBRARY_PATH != *: && $WINEDLLPATH != *: ]] || exit 97
     printf '%s\n' "$#" "${@:2}" > "$HOME/args"
@@ -496,6 +497,18 @@ EOF
     CSP_WINDOW_FIXES=0 "$launcher/csp-launch.sh"
     [[ $(grep -c '^helper ' "$CALLS") == 1 ]]
     if grep -q '^xprop ' "$CALLS"; then exit 1; fi
+    : > "$CALLS"
+    status=0
+    WAIT_HELPER=1 WINE_STATUS=23 "$launcher/clipstudio-launch.sh" || status=$?
+    [[ $status == 23 && $(<"$HOME/args") == 1 ]]
+    grep -Fxq "helper -I $launcher/csp-dialogs.py $studio" "$CALLS"
+    grep -Fxq "wine $studio" "$CALLS"
+    CSP_WINDOW_FIXES=0 "$launcher/clipstudio-launch.sh"
+    DISPLAY='' "$launcher/clipstudio-launch.sh"
+    printf '%s\n' '[Other]' '"Desktop"="Unrelated"' > "$WINEPREFIX/user.reg"
+    "$launcher/clipstudio-launch.sh"
+    [[ $(grep -c '^helper ' "$CALLS") == 1 && $(grep -c '^wine ' "$CALLS") == 4 ]]
+    echo 'ok: CLIP STUDIO uses its own executable, propagates exit status and watches virtual desktops only'
     rm "$tmp/bin/python3" "$WINEPREFIX/user.reg"
     echo 'ok: virtual desktop helper is optional, follows the prefix and can be disabled'
 fi

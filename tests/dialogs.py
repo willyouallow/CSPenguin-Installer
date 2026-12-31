@@ -33,9 +33,11 @@ def probe():
     desktop.set_wm_class('desktop', 'explorer.exe')
     desktop.map()
 
-    def window(kind='DIALOG', owner=None, pid=os.getpid()):
+    def window(kind='DIALOG', owner=None, pid=os.getpid(), studio=False):
         w = desktop.create_window(0, 0, 320, 240, 0, X.CopyFromParent, event_mask=mask)
-        w.set_wm_class('paint', 'CLIPStudioPaint.exe')
+        w.set_wm_class('studio' if studio else 'paint', 'CLIPStudio.exe' if studio else 'CLIPStudioPaint.exe')
+        if studio:
+            w.set_wm_name('CLIP STUDIO')  # Both the main window and its dialogs.
         w.change_property(d.intern_atom('_NET_WM_PID'), Xatom.CARDINAL, 32, [pid])
         w.change_property(d.intern_atom('_NET_WM_WINDOW_TYPE'), Xatom.ATOM, 32,
                           [d.intern_atom('_NET_WM_WINDOW_TYPE_' + kind)])
@@ -65,14 +67,15 @@ def probe():
     exe = Path('CLIPStudioPaint.exe')
     exe.write_bytes(b'MZ')
 
-    def expect_stack(expected):
+    def expect_stack(expected, watcher=None):
+        watcher = watcher or helper
         deadline = time.monotonic() + 3
         while (stack := desktop.query_tree().children) != expected:
-            assert helper.poll() is None, 'helper exited early'
+            assert watcher.poll() is None, 'helper exited early'
             assert time.monotonic() < deadline, (stack, expected)
             time.sleep(0.01)
         assert d.get_input_focus().focus == desktop, 'helper stole focus'
-        assert helper.poll() is None, 'helper exited before main window destruction'
+        assert watcher.poll() is None, 'helper exited before main window destruction'
 
     with exe.open('rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ):
         helper = subprocess.Popen([sys.executable, '-I', 'csp-dialogs.py', exe])
@@ -117,6 +120,37 @@ def probe():
         nested.unmap()
         main.configure(stack_mode=X.Above)
         expect_stack([tool, orphan, foreign, nested, main, modal])
+        for child in (tool, orphan, foreign, nested):
+            child.destroy()
+        studio = Path('CLIPStudio.exe')
+        studio.write_bytes(b'MZ')
+        Path('clipstudio-launch.sh').touch()
+        # Both applications share a desktop, with distinct PIDs and exe mappings.
+        client = """
+import mmap, sys
+with open(sys.argv[1], 'rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ):
+    print('ready', flush=True)
+    sys.stdin.read()
+"""
+        with subprocess.Popen([sys.executable, '-I', '-c', client, studio],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as app:
+            assert app.stdout.readline() == b'ready\n'
+            hub = window('NORMAL', pid=app.pid, studio=True)
+            notice = window(owner=hub, pid=app.pid, studio=True)
+            orphan = window(pid=app.pid, studio=True)
+            hub.configure(stack_mode=X.Above)
+            d.sync()
+            watcher = subprocess.Popen([sys.executable, '-I', 'csp-dialogs.py', studio])
+            expect_stack([main, modal, orphan, hub, notice], watcher)
+            main.configure(stack_mode=X.Above)
+            expect_stack([orphan, hub, notice, main, modal])
+            hub.configure(stack_mode=X.Above)
+            expect_stack([orphan, main, modal, hub, notice], watcher)
+            hub.destroy()
+            d.sync()
+            assert watcher.wait(timeout=3) == 0
+        main.configure(stack_mode=X.Above)
+        expect_stack([orphan, notice, main, modal])
         main.destroy()
         d.sync()
         assert helper.wait(timeout=3) == 0, 'helper failed on main window destruction'
@@ -136,7 +170,7 @@ def probe():
             d.sync()
             subprocess.run(helper.args, timeout=3, check=True)
             native.destroy()
-    print('ok: Paint dialog stacking, focus, clicks and helper exit')
+    print('ok: CLIP STUDIO and Paint dialog stacking, independent locks, focus, clicks and helper exit')
 
 
 def run():
