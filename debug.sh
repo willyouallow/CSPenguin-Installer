@@ -1,4 +1,63 @@
 #!/usr/bin/env bash
+ok()   { echo "  + $1"; }
+warn() { echo "  ! $1"; }
+info() { echo "  - $1"; }
+
+# Inspect device classes only. Do not start Wine or capture input events.
+check_tablet() {
+    local display=X11 devices
+    echo "[tablet]"
+    if [[ -n ${WAYLAND_DISPLAY:-} || ${XDG_SESSION_TYPE:-} == wayland ]]; then
+        display=XWayland
+        info "Wayland: XWayland may expose virtual devices; native Wayland input is not checked"
+    fi
+    if [[ -z ${DISPLAY:-} ]]; then
+        warn "DISPLAY is not set; cannot query XInput on $display"
+    elif ! command -v xinput >/dev/null; then
+        warn "xinput not found; install xinput to check tablet visibility on $display"
+    elif ! devices=$(LC_ALL=C xinput list --long 2>/dev/null); then
+        warn "cannot query XInput on $display; check DISPLAY and access to the X server"
+    else
+        ok "XInput available on $display"
+        # Keep each axis with its own device. Pads and erasers can precede the pen.
+        LC_ALL=C awk '
+            function report() {
+                if (id == "") return
+                seen = 1
+                printf "  %s Stylus candidate (id=%s): %s\n", (pressure ? "+" : "!"), id,
+                    (pressure ? "pressure axis visible (Abs Pressure)" : "no labeled pressure axis")
+            }
+            /[[:space:]]id=[0-9]+[[:space:]]+\[/ {
+                report()
+                id = ""; pressure = 0
+                if ($0 !~ /\[slave[[:space:]]+pointer/) next
+                match($0, /id=[0-9]+/)
+                name = tolower(substr($0, 1, RSTART-1))
+                if (name ~ /(^|[^a-z])(pad|eraser|cursor|puck|mouse)([^a-z]|$)/) next
+                if (name !~ /stylus/) {
+                    if (name ~ /touch|finger/) next
+                    if (name !~ /(^|[^a-z])(pen|tablet|wacom|huion|uclogic)([^a-z]|$)/) next
+                }
+                id = substr($0, RSTART+3, RLENGTH-3)
+                next
+            }
+            /^[[:space:]]*Label:[[:space:]]+Abs Pressure[[:space:]]*$/ { pressure = 1 }
+            END {
+                report()
+                if (!seen) print "  ! No stylus candidate visible in XInput"
+            }
+        ' <<< "$devices"
+    fi
+    info "XInput cannot confirm Wintab support in Wine or working pen pressure in Paint."
+    info "Check Wintab under Preferences > Tablet in Paint."
+    info "With a physical pen and a pressure-sensitive brush, compare light and firm strokes."
+}
+
+if [[ ${1:-} == --tablet ]]; then
+    check_tablet
+    exit 0
+fi
+
 WINEPREFIX="${WINEPREFIX:-$HOME/.wine-csp}"
 LAUNCHER_DIR="$HOME/.local/share/cspenguin"
 LAUNCH_SCRIPT="$LAUNCHER_DIR/csp-launch.sh"
@@ -9,9 +68,6 @@ FREETYPE_DIR="$WINE_DIR/lib/freetype2-2.13.2"
 SYS32="$WINEPREFIX/drive_c/windows/system32"
 CSP_EXE="$WINEPREFIX/drive_c/Program Files/CELSYS/CLIP STUDIO 1.5/CLIP STUDIO PAINT/CLIPStudioPaint.exe"
 
-ok()   { echo "  + $1"; }
-warn() { echo "  ! $1"; }
-info() { echo "  - $1"; }
 indent() {
     local text="${1:-none found}"
     printf '    %s\n' "${text//$'\n'/$'\n    '}"

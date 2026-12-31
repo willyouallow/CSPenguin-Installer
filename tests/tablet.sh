@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# Offline tablet diagnostics: only the xinput stub and awk are on the query path.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/csp-tablet.XXXXXXXX")
+trap 'rm -rf -- "$tmp"' EXIT
+trap 'echo "Failed at line $LINENO" >&2; cat "$tmp/out" "$tmp/calls" >&2' ERR
+mkdir "$tmp/bin"
+ln -s "$(command -v awk)" "$tmp/bin/awk"
+# Also catch the grep/head launcher lookup from the standard report.
+for tool in wine wineserver winetricks sudo systemctl grep head; do
+    cat > "$tmp/bin/$tool" <<'EOF'
+#!/bin/bash
+echo "${0##*/} $*" >> "$CALLS"
+exit 1
+EOF
+    chmod +x "$tmp/bin/$tool"
+done
+
+run() {
+    local expected=$1
+    shift
+    : > "$tmp/calls"
+    env -i PATH="$tmp/bin" HOME="$tmp/home" TMPDIR="$tmp" CALLS="$tmp/calls" "$@" \
+        "$BASH" "$root/debug.sh" --tablet > "$tmp/out" 2>&1
+    [[ $(<"$tmp/calls") == "$expected" && ! -e $tmp/home ]]
+    grep -Fqx '[tablet]' "$tmp/out"
+    grep -Fq 'cannot confirm Wintab' "$tmp/out"
+    grep -Fq 'physical pen' "$tmp/out"
+    if grep -Fq '[system]' "$tmp/out"; then return 1; fi
+}
+
+run '' DISPLAY=:99
+grep -Fq 'xinput not found' "$tmp/out"
+cat > "$tmp/bin/xinput" <<'EOF'
+#!/bin/bash
+echo "xinput $*" >> "$CALLS"
+[[ $# == 2 && $1 == list && $2 == --long && $LC_ALL == C ]] || exit 1
+case $SCENE in
+    x11)
+        echo '⎡ Virtual core pointer                   id=2   [master pointer (3)]
+⎜   ↳ Wacom Intuos Pen pad               id=9   [slave  pointer (2)]
+⎜   ↳ Wacom Intuos Pen stylus            id=10  [slave  pointer (2)]
+          Label: Abs X
+          Label: Abs Y
+⎜   ↳ Wacom Intuos Pen eraser            id=11  [slave  pointer (2)]
+          Label: Abs Pressure
+⎜   ↳ HUION Tablet Pen                   id=12  [slave  pointer (2)]
+          Label: Abs Pressure
+          Label: Abs Tilt X
+⎣ Virtual core keyboard                  id=3   [master keyboard (2)]' ;;
+    wayland)
+        echo 'WARNING: running xinput against an Xwayland server.' >&2
+        echo '    ↳ xwayland-tablet stylus:14   id=15  [slave  pointer (2)]
+          Label: Abs Pressure' ;;
+    other)
+        echo '    ↳ Open Virtual Device        id=5   [slave  pointer (2)]
+    ↳ Wacom Tablet Finger touch          id=6   [slave  pointer (2)]
+          Label: Abs Pressure
+    ↳ Tablet Pen Buttons                 id=7   [slave  keyboard (3)]' ;;
+    *) exit 1 ;;
+esac
+EOF
+chmod +x "$tmp/bin/xinput"
+run '' WAYLAND_DISPLAY=wayland-1
+grep -Fq 'DISPLAY is not set; cannot query XInput on XWayland' "$tmp/out"
+query='xinput list --long'
+run "$query" DISPLAY=:99 SCENE=failed
+grep -Fq 'cannot query XInput on X11' "$tmp/out"
+echo 'ok: missing xinput, absent DISPLAY and inaccessible X server'
+
+run "$query" DISPLAY=:99 SCENE=x11
+grep -Fq 'XInput available on X11' "$tmp/out"
+[[ $(grep -c 'Stylus candidate' "$tmp/out") == 2 ]]
+grep -Fq 'id=10): no labeled pressure axis' "$tmp/out"
+grep -Fq 'id=12): pressure axis visible (Abs Pressure)' "$tmp/out"
+run "$query" DISPLAY=:99 SCENE=other
+grep -Fq 'No stylus candidate visible' "$tmp/out"
+echo 'ok: X11 reports pressure per stylus and ignores unrelated devices'
+
+run "$query" DISPLAY=:99 WAYLAND_DISPLAY=wayland-1 SCENE=wayland
+grep -Fq 'XInput available on XWayland' "$tmp/out"
+grep -Fq 'native Wayland input is not checked' "$tmp/out"
+grep -Fq 'id=15): pressure axis visible' "$tmp/out"
+echo 'ok: XWayland visibility, Wintab limits and physical pen check'
