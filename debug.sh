@@ -9,15 +9,18 @@ check_tablet() {
     echo "[tablet]"
     if [[ -n ${WAYLAND_DISPLAY:-} || ${XDG_SESSION_TYPE:-} == wayland ]]; then
         display=XWayland
-        info "Wayland: XWayland may expose virtual devices; native Wayland input is not checked"
     fi
     if [[ -z ${DISPLAY:-} ]]; then
         warn "DISPLAY is not set; cannot query XInput on $display"
     elif ! command -v xinput >/dev/null; then
         warn "xinput not found; install xinput to check tablet visibility on $display"
-    elif ! devices=$(LC_ALL=C xinput list --long 2>/dev/null); then
+    elif ! devices=$(LC_ALL=C xinput list --long 2>&1); then
         warn "cannot query XInput on $display; check DISPLAY and access to the X server"
     else
+        # A client with just DISPLAY can still get the XWayland warning on stderr.
+        if [[ $devices == *'WARNING: running xinput against an Xwayland server.'* ]]; then
+            display=XWayland
+        fi
         ok "XInput available on $display"
         # Keep each axis with its own device. Pads and erasers can precede the pen.
         LC_ALL=C awk '
@@ -33,20 +36,23 @@ check_tablet() {
                 if ($0 !~ /\[slave[[:space:]]+pointer/) next
                 match($0, /id=[0-9]+/)
                 name = tolower(substr($0, 1, RSTART-1))
-                if (name ~ /(^|[^a-z])(pad|eraser|cursor|puck|mouse)([^a-z]|$)/) next
-                if (name !~ /stylus/) {
-                    if (name ~ /touch|finger/) next
-                    if (name !~ /(^|[^a-z])(pen|tablet|wacom|huion|uclogic)([^a-z]|$)/) next
-                }
+                if (name ~ /(^|[^a-z])(pad|eraser|cursor|puck|mouse|finger)([^a-z]|$)/) next
+                # "Pen and touch" can be part of the model name before the tool suffix.
+                if (name ~ /touch/ && name !~ /(^|[^a-z])(pen|stylus)(:[0-9]+)?[[:space:]]*$/) next
+                if (name !~ /(^|[^a-z])(stylus|pen|tablet|wacom|huion|uclogic)([^a-z]|$)/) next
                 id = substr($0, RSTART+3, RLENGTH-3)
                 next
             }
+            /Type:[[:space:]]+XITouchClass/ { id = "" }
             /^[[:space:]]*Label:[[:space:]]+Abs Pressure[[:space:]]*$/ { pressure = 1 }
             END {
                 report()
                 if (!seen) print "  ! No stylus candidate visible in XInput"
             }
         ' <<< "$devices"
+    fi
+    if [[ $display == XWayland ]]; then
+        info "Wayland: XWayland may expose virtual devices; native Wayland input is not checked"
     fi
     info "XInput cannot confirm Wintab support in Wine or working pen pressure in Paint."
     info "Check Wintab under Preferences > Tablet in Paint."
@@ -308,21 +314,6 @@ indent "$_modules"
 echo "  input devices:"
 _inputdevs="$(grep -A5 -Ei 'wacom|huion|tablet|stylus|pen' /proc/bus/input/devices 2>/dev/null)"
 indent "$_inputdevs"
-echo "  xinput:"
-_xinput_list="$(xinput list 2>/dev/null)"
-_xinput_tablets="$(echo "$_xinput_list" | grep -Ei 'wacom|huion|tablet|stylus|pen')"
-if [[ -n "$_xinput_tablets" ]]; then
-    indent "$_xinput_tablets"
-    _stylus_line="$(echo "$_xinput_tablets" | grep -Ei 'stylus|pen' | head -1)"
-    [[ -z "$_stylus_line" ]] && _stylus_line="$(echo "$_xinput_tablets" | head -1)"
-    _dev_id="$(echo "$_stylus_line" | grep -o 'id=[0-9]*' | head -1 | cut -d= -f2)"
-    if [[ -n "$_dev_id" ]]; then
-        echo "  pressure axis (device $_dev_id):"
-        xinput list-props "$_dev_id" 2>/dev/null | grep -i 'pressure\|abs' | sed 's/^/    /' || echo "    (none)"
-    fi
-else
-    echo "    none found (or xinput not installed)"
-fi
 echo "  packages:"
 if [[ -f /etc/redhat-release ]] && command -v rpm &>/dev/null; then
     for pkg in xorg-x11-drv-wacom libwacom libwacom-data; do
@@ -343,5 +334,7 @@ elif command -v dpkg &>/dev/null; then
 else
     info "skipping package checks on this distribution"
 fi
+
+check_tablet
 
 echo ""
