@@ -4,13 +4,23 @@
 
 [Install](#install) · [Update an existing installation](#updating) · [Test results](docs/upstream-issues.md#what-we-checked-in-this-fork) · [Report an issue](https://github.com/willyouallow/CSPenguin-Installer/issues)
 
-## Why use this fork?
+## This fork vs. the original
 
-- **Start Paint faster.** Reusing Wine’s font list cut the median time to the first stroke from 48.3 to 32.1 seconds on [our Paint EX 5.0.4 test system](docs/upstream-issues.md#paint-startup-with-directwrite). The gain depends on your fonts and hardware.
-- **Keep dialogs in view.** If **Save As** opens behind Paint, the [window helper](#windows-and-menus) brings it to the front inside Wine’s virtual desktop. We tested this on Niri with Xwayland.
-- **Browse and open drawings.** Select several `.clip` files to open them as tabs. In [our thumbnail test](docs/upstream-issues.md#launcher-previews-and-updates), generating a preview of a 3840 × 2160 drawing took 4.9 ms, down from 13.8 ms.
-- **Reduce idle CPU usage.** If Paint keeps the CPU busy even after you stop drawing, try [WineD3D](#startup-and-brushes) for one session. DXVK remains the default.
-- **[Repair Wine](#updating-wine) without reinstalling Paint.** The installer can restore missing Wine components. Updates preserve your `dxvk.conf` and back up launcher scripts before replacing them.
+Both installers support **CSP 4.x and 5.x**, bundle **Wine 11.4** and include DXVK, WebView2, `.clip` previews and KDE window rules.
+
+| What you do | [Original · parka6060](https://github.com/parka6060/CSPenguin-Installer/tree/868d022adfdc3740449241f4721debbf4b1b1426) | This fork · willyouallow |
+| :--- | :--- | :--- |
+| **Start Paint** | Lightweight CJK font | Same font + [reuse of the full font list](#startup-and-brushes) |
+| **Open several drawings** | One file per launcher call | **All selected files** open as tabs |
+| **Open another file** | Scans material databases on each launch | **Skips the scan**; optional preload at login |
+| **Generate a `.clip` thumbnail** | 10.3 ms | **3.3 ms** · [same pixels](docs/upstream-issues.md#original-vs-fork-thumbnail-test) |
+| **Find a hidden Save As dialog** | Standard Wine window stacking | [Raises covered dialogs](#windows-and-menus) in a Wine desktop with Python Xlib |
+| **Switch renderer** | DXVK by default | DXVK + [WineD3D shortcut](#startup-and-brushes) for one session |
+| **Update custom settings** | Rewrites `dxvk.conf` and launchers | **Keeps `dxvk.conf`** and backs up changed launchers |
+| **Repair the same Wine version** | Offers a configuration update or reinstall | [Restores missing Wine components](#updating-wine) without reinstalling Paint |
+| **Verify downloads** | SHA-256 for Gecko | Also checks Wine, downloaded patches, the font and thumbnailer |
+
+**Paint startup:** in [separate tests of this fork](docs/upstream-issues.md#paint-startup-with-directwrite), enabling the font cache cut the median time to the workspace from **52.0 to 26.0 s**. With a 4096 × 3072 PNG, time to the first stroke fell from **48.3 to 32.1 s**. The thumbnail row above compares the two repositories directly.
 
 We tested **Paint EX 5.0.4** on Fedora 44 with Intel and NVIDIA graphics. A two-layer drawing retained both layers and the brush stroke after saving and reopening. Pen pressure, 3D layers and cloud sync remain untested. [Full test notes](docs/upstream-issues.md#what-we-checked-in-this-fork)
 

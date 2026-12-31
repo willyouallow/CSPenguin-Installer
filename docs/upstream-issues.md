@@ -67,6 +67,10 @@ We ran a copy of Paint EX 5.0.4 with Wine 11.4 in a private Niri/Xwayland sessio
 
 With the same two-layer `.clip` open, we waited 1.5 seconds after the canvas appeared and measured Paint's CPU time for about four seconds with the pointer still. In the first completed sample for each renderer, Paint used 48.9% of one core with DXVK and 11.1% with WineD3D. These figures exclude wineserver. The test host also had intermittent process creation failures, and one DXVK relaunch did not show the main window within 64 seconds. We could not establish a reliable difference in startup or brush switching times on this system.
 
+### Original vs. fork thumbnail test
+
+We ran the shipped Linux thumbnailers from [upstream `868d022`](https://github.com/parka6060/CSPenguin-Installer/tree/868d022adfdc3740449241f4721debbf4b1b1426) and [this fork `5f2c010`](https://github.com/willyouallow/CSPenguin-Installer/tree/5f2c010c449bf41fb1e3cc5afaa6aebbaa606d4b) on the same synthetic `.clip` fixture. It used the `CanvasPreview` database layout and a solid 1024 × 576 RGB preview from [the test suite](../tests/thumbnailer.py). After one warm-up each, we reversed the order every round for 31 rounds on a single CPU. Median time including process startup and output was 10.34 ms and 3.31 ms respectively. The decoded 256 × 144 images matched pixel for pixel. This measures file manager previews; Paint opens the drawing separately.
+
 ### Launcher, previews and updates
 
 Compared with `5381c8a` on the same machine:
