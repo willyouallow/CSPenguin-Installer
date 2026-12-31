@@ -1,0 +1,55 @@
+diff --git a/src/dxgi/dxgi_output.cpp b/src/dxgi/dxgi_output.cpp
+index 8814f5c..6c11d0b 100644
+--- a/src/dxgi/dxgi_output.cpp
++++ b/src/dxgi/dxgi_output.cpp
+@@ -487,6 +487,50 @@ namespace dxvk {
+
+     m_monitorInfo->ReleaseMonitorData();
+
++#ifdef _WIN32
++    // Local CLIP STUDIO test: keep the DXVK deadline, shorten only the final spin.
++    using DelayProc = LONG (NTAPI *)(BOOLEAN, const LARGE_INTEGER*);
++    static const auto cspDelay = [] () -> DelayProc {
++      const auto exe = str::tolower(env::getExeName());
++      if (exe != "clipstudio.exe" && exe != "clipstudiopaint.exe")
++        return nullptr;
++
++      if (env::getEnvVar("DXVK_CSP_VBLANK") == "0")
++        return nullptr;
++
++      HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
++      auto delay = ntdll ? reinterpret_cast<DelayProc>(::GetProcAddress(ntdll, "NtDelayExecution")) : nullptr;
++      if (delay)
++        Logger::info("DxgiOutput::WaitForVBlank: CSP short spin (200 us)");
++      return delay;
++    }();
++
++    if (cspDelay) {
++      // Convert t2 to the signed clock type before subtracting a later time.
++      const Sleep::TimePoint target = t2;
++      constexpr auto margin = std::chrono::microseconds(200);
++      auto now = dxvk::high_resolution_clock::now();
++      while (target - now > margin) {
++        // Negative relative delay in 100 ns units, as in Sleep::systemSleep.
++        LARGE_INTEGER ticks;
++        ticks.QuadPart = -(target - now - margin).count() / 100;
++        if (ticks.QuadPart == 0)
++          break;
++        if (cspDelay(FALSE, &ticks) < 0) {
++          Sleep::sleepUntil(dxvk::high_resolution_clock::now(), target);
++          return S_OK;
++        }
++        now = dxvk::high_resolution_clock::now();
++      }
++
++      while (now < target) {
++        YieldProcessor();
++        now = dxvk::high_resolution_clock::now();
++      }
++      return S_OK;
++    }
++#endif
++
+     // Sleep until the given time point
+     Sleep::sleepUntil(t1, t2);
+     return S_OK;
