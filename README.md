@@ -28,6 +28,8 @@ Both installers support **CSP 4.x and 5.x**, bundle **Wine 11.4** and include DX
 
 **While drawing:** on Intel HD 630, the median time from pressing `B` to seeing the brush icon change fell from **666 to 303 ms** with the [optional Wine patch](#faster-tool-switching). We compared the cache off and on in this fork. [Test details and limitations](docs/upstream-issues.md#tool-switching-in-paint)
 
+**Idle CPU:** with a canvas open, the optional `--paint-idle` mode reduced Paint’s CPU use from **46.2% to 8.0%** of one logical CPU on Intel HD 630 and **48.7% to 11.2%** on NVIDIA GTX 1050 Ti. Both settings used DXVK 3.1.1. [Measurements and UI response times](docs/upstream-issues.md#reducing-idle-cpu-with-dxvk)
+
 We tested **Paint EX 5.0.4** on Fedora 44 with Intel and NVIDIA graphics. A two-layer drawing retained both layers and the brush stroke after saving and reopening. Pen pressure, 3D layers and cloud sync remain untested. [Full test notes](docs/upstream-issues.md#what-we-checked-in-this-fork)
 
 ## Requirements
@@ -178,7 +180,7 @@ The installer backs up `wineserver` and `win32u.so` before replacing them. To re
 
 **Font list at startup:** [Update](#updating) to enable the cache. Paint reuses the full DirectWrite font collection in memory. If you install a font while Paint is open, restart Paint to refresh the list. To compare startup times or troubleshoot a missing font, close Paint and run `CSP_FONT_CACHE=0 ~/.local/share/cspenguin/csp-launch.sh` for one session.
 
-**Lower CPU use with DXVK 3.1.1:** close Paint and run `./install.sh --paint-idle` from a checkout. The optional [modified DXGI library](patches/paint-idle/README.md) lets the CPU sleep longer while waiting for the next refresh. It lives beside Paint and keeps the original system DLLs. Run `./install.sh --restore-idle` to remove it before upgrading DXVK or reinstalling. This option requires the original x64 DXVK 3.1.1 pair and Wine 11.4.
+**Lower CPU use with DXVK 3.1.1:** close Paint and run `./install.sh --paint-idle` from a checkout. If you have an older launcher, run `./install.sh --update` first. The optional [modified DXGI library](patches/paint-idle/README.md) lets the CPU sleep longer while waiting for the next refresh. It lives beside Paint and keeps the original system DLLs. Run `./install.sh --restore-idle` to remove it before upgrading DXVK or reinstalling. This option requires the original x64 DXVK 3.1.1 pair and Wine 11.4.
 
 **WineD3D:** close all Paint windows, then choose **Launch Paint with WineD3D** from the Paint shortcut's context menu. From a terminal, run:
 
@@ -188,7 +190,7 @@ The installer backs up `wineserver` and `win32u.so` before replacing them. To re
 
 You can add drawing paths after `--wined3d`, or set `CSP_RENDERER=wined3d` for a launcher invocation. This uses Wine's built-in DXGI and Direct3D 11 libraries for that session. It leaves DXVK installed and preserves the prefix settings. To switch back, close Paint and launch it normally. A running Paint instance keeps its renderer when opening another drawing.
 
-With a 2D drawing open on an Intel/NVIDIA laptop, Paint used about 49% of one CPU core at idle with DXVK and 11% with WineD3D in one sample per mode. Repeated software-rendered tests showed a similar drop. We found no consistent startup improvement. The regular shortcut keeps the existing graphics settings. 3D layers remain untested. [Measurements and limitations](docs/upstream-issues.md#performance-measurements)
+With a 2D drawing open on an Intel/NVIDIA laptop, Paint used about 49% of one CPU core at idle with unmodified DXVK and 11% with WineD3D in one sample per mode. Repeated software-rendered tests showed a similar drop. We found no consistent startup improvement. The regular shortcut keeps the existing graphics settings. 3D layers remain untested. [Measurements and limitations](docs/upstream-issues.md#performance-measurements)
 
 **If switching from the eraser back to a brush feels slow:** choose the brush, then switch the **Tool Group** dock to **Brush Size** or **Tool Settings** while drawing. You can also collapse just that dock with its double arrow. Keep using `E` and `B` to switch tools. Return to **Tool Group** to pick another brush. This avoids redrawing the list on each switch and keeps your brushes intact. [Test results and limitations](docs/upstream-issues.md#performance-measurements)
 

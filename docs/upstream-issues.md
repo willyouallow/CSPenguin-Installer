@@ -35,7 +35,9 @@ Unless marked as hardware tests, the measurements below used llvmpipe. The insta
 
 **Windows profiles:** In a copy of 5.0.4, Wine reported Windows 10 (10.0.19045) to the manager with `CLIPStudio.exe` set to `win10`. We kept Paint on `win81` and WebView2 on `win7`. Changing WebView2 to `win10` left Home gray in our test. The 5.1.2 preset uses the same settings; only its installer was tested. A browser running on Linux uses its own platform information.
 
-**DirectComposition:** The [lifetime test](../tests/dcomp-lifetime.cpp) reproduced an extra target reference with the previous DLL. The new DLL released both visual trees and their D3D11 textures when the last owner let go. It also passed the 233-family font test. In an offline Intel run on 5.0.4, all 13 snapshots of the manager, including Home, Projects, Materials and the sync notice, matched the previous DLL pixel for pixel. The old DLL wrote six lines (505 bytes) to a fresh debug log; the new one created no log by default. This checks resource ownership and output. We did not measure a reduction in the manager’s working set.
+**DirectComposition:** The [lifetime test](../tests/dcomp-lifetime.cpp) reproduced an extra target reference with the previous DLL. The new DLL released both visual trees and their D3D11 textures when the last owner let go. It also passed the 233-family font test. The old DLL wrote six lines (505 bytes) to a fresh debug log; the new one created no log by default. We did not measure a reduction in the manager’s working set.
+
+In the first offline comparisons on Intel and NVIDIA with 5.0.4, all 13 snapshots of the manager, including Home, Projects, Materials and the sync notice, matched the previous DLL’s Intel run pixel for pixel. In a follow-up run, the background behind the initial notice differed while Home was loading. The notice itself and all 12 views after dismissal still matched.
 
 We tested **CLIP STUDIO 5.0.4** (`CLIPStudio.exe`, the Projects and Manage Materials manager). A Wine trace showed DirectWrite releasing its last reference to the system font collection 16 times before the first window appeared. With the [font cache](../README.md#clip-studio-startup), we saw one such release by the time the sync notice appeared. The [font test](../tests/font-collection.cpp) found the same localized names and face counts for all 233 families with caching off and on.
 
@@ -79,6 +81,27 @@ On an NVMe drive with Btrfs, we compared the login script from `cd385cf` with th
 - After the job finished, reading those files with `pread` in 256 KiB chunks took 76.97 ms before and 24.55 ms after. A separate test that mapped the files and touched one byte per 4 KiB page took 78.48 ms before and 17.47 ms after.
 
 These tests time file access only. The host was still failing to create threads, so we could not measure the effect on time to canvas. Already cached files may see little benefit.
+
+### Reducing idle CPU with DXVK
+
+We tested the [optional DXGI build](../patches/paint-idle/README.md) in two ways on a 60 Hz Wine desktop. `DXVK_CSP_VBLANK=0` selects the original wait in the same DLL. The default uses a short final spin. All tests kept the original DXVK 3.1.1 x64 `d3d11.dll`.
+
+**Paint EX 5.0.4, Intel HD 630:** four launches in separate offline copies on Fedora 44 (Core i7-7700HQ, Wine 11.4, 1600 × 1000 Niri/Xwayland desktop). We used the original wait, modified wait, modified wait, original wait. Each run opened the same 4096 × 3072 PNG with Tool Group visible and the Wine property cache enabled. After the canvas appeared, we waited 1.1 s and sampled Paint’s CPU time over five seconds with the pointer still. Linux reported 100 accounting ticks per second. We timed tool changes by polling X11 pixels about every 2 ms. We pooled the timings per mode and used nearest-rank percentiles.
+
+- Median idle CPU fell from **46.2% to 8.0% of one logical CPU** (48.0 and 44.4% versus 8.4 and 7.6%). The separate wineserver used 5.1% and 5.4% respectively.
+- After one warm-up cycle, Paint used **4.87 → 2.84 CPU-seconds** per 15 `E` → `B` cycles, including 140 ms pauses after each key. Elapsed time was similar (7.45 → 7.38 s). The CPU savings include those idle pauses.
+- Across 30 returns per mode, the brush icon changed in 117.4 → 109.5 ms (median), with p95 of 166.5 → 139.1 ms. Per-launch medians overlapped (117.1 and 122.8 ms versus 105.3 and 121.2 ms). Clicking two brushes in the list took 82.5 → 85.9 ms and 78.7 → 93.4 ms (12 selections each per mode). Zoom took 32.2 → 37.6 ms. We found no consistent improvement in responsiveness. The canvas and palettes matched pixel for pixel after tool selection, zoom and fit. The mouse stroke and Undo checks passed throughout.
+
+**GeForce GTX 1050 Ti:** we ran one pair before installation in a test copy and the reverse pair on fresh copies of the updated installation. Both pairs used the same DXGI and D3D11 binaries. DXVK logged device creation on NVIDIA in all four runs.
+
+- Median Paint idle CPU fell from **48.7% to 11.2% of one logical CPU** (49.2 and 48.2% versus 11.0 and 11.4%). The separate wineserver used 6.5% and 7.1% respectively. Paint used 4.965 → 3.135 CPU-seconds per 15 cycles, with elapsed time of 7.37 → 7.51 s.
+- The brush icon changed in 117.7 → 120.4 ms (median across 30 returns per mode). The p95 was 264.3 → 143.1 ms, but each p95 represents just the second-slowest sample. The zoom-to-fit check took 37.3 → 62.1 ms (12 samples per mode). Use this option for the CPU savings. The small samples and mixed response times do not establish a speedup for drawing.
+
+**Compatibility checks:** with the optional DLL present, the previous `--wined3d` command mixed Wine’s D3D11 with the local DXGI and aborted on `DXGID3D10CreateDevice`. Wine 11.4 checks `*dxgi` before `dxgi` for libraries outside `system32`. The updated launcher requests built-ins for both keys. Paint loaded Wine’s own DXGI, opened the canvas and passed the tool, stroke and Undo checks, even with conflicting inherited overrides.
+
+In a separate DXVK session we checked Redo, a new raster layer, text entry, and opening and closing three more documents. When launching Paint via Draw, we verified the loaded DLLs by hash: the manager used the original system DXGI and Paint used its local build. The grade dialog returned to the front after three forced overlaps without changing focus.
+
+**Wait timing:** the [DXGI probe](../tests/vblank.cpp) warmed up for 30 calls, then timed 300 calls per run, alternating original, modified, modified, original. In two such series the median was 16.667 ms throughout, and p95 stayed within 16.667–16.669 ms. CPU use on the calling thread fell from 39.6–39.8% of one core to 0.4–0.8%. The modified wait had more variation at p99 (16.681–16.840 ms versus 16.668–16.672 ms). One of 1,200 modified waits exceeded 1.5 times the median (about 25 ms), compared with none of the original waits. With the probe renamed to `other.exe`, CPU stayed near 40%. This probe measures DXGI call intervals. It does not measure displayed frames or physical pen latency.
 
 ### Renderer and idle CPU
 
