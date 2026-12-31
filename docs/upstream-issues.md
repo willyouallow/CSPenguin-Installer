@@ -19,7 +19,13 @@ In a separate hardware test, Paint EX 5.0.4 opened a 4096 × 3072 PNG on Intel H
 
 **Save As:** in the isolated copy, Wine's Desktop symlink pointed to a missing directory. The folder list stayed empty and Save had no effect, even with a valid Documents link. Creating the missing directory and reopening the dialog restored saving. `debug.sh` now reports broken Desktop and Documents links and leaves them untouched.
 
-**Untested here:** tablet input, 3D layers, KDE, Hyprland, Linux Mint, file manager previews, sign-in, ASSETS, cloud sync and video export. An X11 clipboard read from the test session found no selection owner; cross-application clipboard support remains unconfirmed.
+**Untested here:** tablet input, 3D layers, KDE, Hyprland, Linux Mint, file manager previews, sign-in, ASSETS, cloud sync and video export.
+
+### Copying images
+
+We tested Paint 5.0.4 on Wine 11.4 in private Niri/Xwayland sessions with Intel HD 630 and GeForce GTX 1050 Ti. On each GPU, we sent four different 640 × 480 two-color images to the clipboard: PNG and BMP via `xclip`, then PNG and BMP via `wl-copy`. All eight pastes showed both expected colors. Undo restored the sampled canvas pixels in every case.
+
+After **Select All → Copy** and switching to another window, the Win32 clipboard listed only a private format (`0x02ff`). Neither `xclip` nor `wl-paste` could obtain a PNG or BMP. We tested a 640 × 480 source on Intel and a 4096 × 3072 source on NVIDIA. On Intel, pasting the small image into a second Paint document reproduced both colors. A separate Win32 program in each session published a standard `CF_DIB` bitmap. Both Linux clients retrieved the exact 192 × 128 image after the focus change. The test did not establish why this copy of Paint omitted standard image formats. [CELSYS's Windows release notes for 5.1.0](https://www.clipstudio.net/en/dl/release_note/v5/#510) mention pasting into certain external applications. We did not test that change.
 
 ## Performance measurements
 
@@ -77,6 +83,8 @@ On the **GeForce GTX 1050 Ti**, we repeated the test in the order on, off, on. D
 
 **Compatibility:** the [Win32 test](../tests/window-properties.c) exercises property changes from another process, 300 alternating writes and removals from another thread, integer atoms, long names and destroyed windows. We ran it with the modified pair, a stock server and modified client, and a modified server and stock client. Both mixed combinations passed and used the slower server path. The [installer test](../tests/paint-ui.sh) covers repeated installation, a failed second rename, invalid backups and restoring the original binaries without a download.
 
+**Recovery:** in an offline copy of the installation we interrupted `--restore-ui` with SIGTERM after each rename in turn. Both times the installed pair matched its original checksums after rollback. We then removed both components, recovered them from the local backups and verified that another restore separated a deliberately hard-linked `wineserver` backup. A full repair from the cached Wine archive and a fresh `--paint-ui` also passed. The Paint executable, DXVK files, `dxvk.conf` and palette layout matched their initial checksums.
+
 ### First stroke after returning to a brush
 
 We tested two per-launch settings in separate offline copies of Paint 5.0.4 on the same Core i7-7700HQ with the Wine property cache and Paint-local DXGI enabled. Tool Group stayed visible. The 1600 × 1000 virtual desktop displayed a 4096 × 3072 PNG. We verified `dxgi.maxFrameLatency = 1` in DXVK's effective configuration and `uclamp.min = 512` in the Paint thread's Linux scheduler diagnostics. The median sampled CPU frequency across cores after each cycle was about 900 MHz in all modes. Those samples do not capture the clock throughout a stroke.
@@ -89,6 +97,17 @@ We used two launches per mode per GPU, in mirrored order. The figures below give
 - **GeForce GTX 1050 Ti:** 127.6/147.4, 129.6/144.8 and 129.4/147.6 ms. Median zoom-to-fit took 47.7, 52.7 and 31.8 ms. The clamp's two per-run zoom-to-fit medians varied from 30.1 to 56.5 ms.
 
 All 300 strokes and their Undo events reached the test thresholds. After settling, 299 strokes had 50 dark pixels in the sample; one Intel run with the queue limit had 26. The cause is unknown. Brush selection, zoom and fit screenshots matched across modes. Neither experiment improved the first stroke consistently across GPUs, so both settings remain unchanged.
+
+**Follow-up on stroke coverage:** we ran another 240 mouse strokes across Intel and NVIDIA, once per GPU with the default queue and once with the queue limit. Each run shuffled 20 repetitions each of 0, 28 and 180 ms delays after `B`. We compared a 400 × 30 pixel strip with the actual blank canvas, which contained two slightly different shades. All 240 strokes covered the same 260 consecutive columns at red < 225, with 50 dark pixels in the middle sample. Undo returned the entire strip to its original pixels each time. We could not reproduce the earlier outlier. These screen samples cannot establish whether every motion event reached Paint.
+
+### CPU affinity experiment
+
+On the same laptop we temporarily pinned Paint’s main thread and wineserver’s main thread to the same logical CPU after the canvas opened. We left the other existing threads alone. Each GPU had one run with CPU 2 and one with CPU 3. Within each run we compared the default and pinned settings in four blocks (ABBA or BAAB), reversing the order between GPUs and runs. Each block included 12 `E` → `B` cycles with 140 ms pauses after each key, followed by six mouse strokes with the brush already selected. Timings below are pooled medians per setting.
+
+- **Tool switching:** compared with default scheduling, pinning reduced the combined CPU time of Paint and wineserver during those cycles by 13–20% across the four runs. Median time to the brush icon fell by 1.4–6.4 ms. The CPU 2 tests also showed faster strokes, from 42.4 to 36.3 ms on Intel and 41.3 to 36.6 ms on NVIDIA.
+- **CPU 3 follow-up:** strokes with the brush already selected took 36.2 → 35.7 ms on Intel and 32.7 → 37.2 ms on NVIDIA. Median Undo time rose from 30.3 to 41.6 ms on Intel and 29.1 to 40.8 ms on NVIDIA. Zoom took 32.8 → 33.7 and 34.0 → 30.8 ms respectively (16 samples per setting). For a separate set of strokes starting 28 ms after `B`, time from `B` to visible ink was 122.3 → 122.1 ms on Intel and 124.7 → 121.5 ms on NVIDIA. All 96 strokes covered 260 dark columns and Undo restored the sampled strip.
+
+CPU frequency varied between blocks. The small tool-switching gains came with slower responses in some drawing and Undo tests. The launcher leaves CPU scheduling unchanged.
 
 ### Cold file cache
 

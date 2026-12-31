@@ -107,7 +107,7 @@ Or via curl:
 curl -fsSL https://raw.githubusercontent.com/willyouallow/CSPenguin-Installer/main/install.sh | bash -s -- --update-wine
 ```
 
-This installs the Wine version tested with the bundled patches. If you installed Paint in a custom prefix, set `WINEPREFIX` to that directory before running either update command. The installer checks for Paint there before replacing Wine. If a required component such as `ntdll.so`, `win32u.so` or `kernel32.dll` is missing or empty, `--update-wine` verifies the archive and extracts Wine again. With a verified backup from `--paint-ui`, try `--restore-ui` first for a missing or empty `win32u.so`.
+This installs the Wine version tested with the bundled patches. If you installed Paint in a custom prefix, set `WINEPREFIX` to that directory before running either update command. The installer checks for Paint there before replacing Wine. If a required component such as `ntdll.so`, `win32u.so` or `kernel32.dll` is missing or empty, `--update-wine` verifies the archive and extracts Wine again. With verified backups from `--paint-ui`, try `--restore-ui` first for a missing or empty `wineserver` or `win32u.so`.
 
 During a Wine replacement the installer pauses the active pre-warm service. It keeps the previous bundle until FreeType, patches, launchers and registry import succeed, then resumes the service. A failed update restores replaced libraries and launcher files. Keep a separate backup of the prefix: this rollback does not undo registry writes, Windows setup actions or a power loss.
 
@@ -116,6 +116,8 @@ Wine repair refreshes the launcher scripts. To add the WineD3D and Wine configur
 ## Windows and menus
 
 **Empty Save As dialog:** if the folder list is blank and Save has no effect, run `./debug.sh` and check the Wine Desktop and Documents links. In one test the Desktop link pointed to a missing Linux directory. Restoring the directory and reopening Save As fixed the dialog. If a link points to an external drive, check that the drive is mounted first.
+
+**Copying images:** in our [Paint 5.0.4 clipboard tests](docs/upstream-issues.md#copying-images), PNG and BMP pasted from Linux into Paint. Copying between Paint documents worked, but Linux applications received no usable image from Paint. If this happens, export a PNG and open it in the other application. CELSYS lists an external paste fix in [5.1.0](https://www.clipstudio.net/en/dl/release_note/v5/#510); we have not verified it on Wine.
 
 Use **Configure Wine for Paint** in the application shortcut menu or run `~/.local/share/cspenguin/csp-launch.sh --winecfg`. This opens the bundled Wine configuration for the Paint prefix, including Graphics and DPI settings.
 
@@ -179,6 +181,8 @@ curl -fsSL https://raw.githubusercontent.com/willyouallow/CSPenguin-Installer/ma
 If the login pre-warm service is running, log out and back in after installing or restoring. Otherwise, start Paint normally. For one session without the cache, close Paint and run `CSP_PROP_CACHE=0 ~/.local/share/cspenguin/csp-launch.sh`.
 
 The installer backs up `wineserver` and `win32u.so` before replacing them. To restore both original files, run `./install.sh --restore-ui` or replace `--paint-ui` with `--restore-ui` in the command above. [Source, build and compatibility notes](patches/paint-ui/README.md)
+
+Run `bash debug.sh --paint` to check the installed Wine pair, its backups, the pre-warm service’s executable and the optional Paint-local DXGI. It does not start Wine or change files. If a service still uses an older executable, save your work and log out and back in. The report cannot tell which settings an open Paint window inherited.
 
 **Pen pressure:** run `bash debug.sh --tablet` with the tablet connected. It checks which styluses and pressure axes XInput exposes without launching Wine or changing the devices. On Wayland this shows the XWayland view. Check Wintab in Paint’s **Preferences → Tablet**, then compare light and firm strokes with a pressure-sensitive brush. A visible axis alone cannot confirm working pressure in Paint.
 
@@ -245,7 +249,7 @@ Please [report problems with this fork here](https://github.com/willyouallow/CSP
 
 ## Testing
 
-Run `bash tests/regression.sh`, `bash tests/runtime-deps.sh` and `bash tests/paint-ui.sh` from the checkout. The offline tests use a temporary home and stand-ins for Wine, system services, downloads and X11. Python 3 enables the interactive installation tests via a pseudo-terminal. Testing CSP itself requires a separate installation.
+Run `bash tests/regression.sh`, `bash tests/runtime-deps.sh`, `bash tests/paint-ui.sh` and `bash tests/tablet.sh` from the checkout. The offline tests use a temporary home and stand-ins for Wine, system services, downloads and X11. Python 3 enables the interactive installation tests via a pseudo-terminal. Testing CSP itself requires a separate installation.
 
 Run `python3 -I tests/dialogs.py` to test modal stacking in a private Weston/Xwayland session. It uses Bubblewrap and Python Xlib, and skips if unavailable.
 
