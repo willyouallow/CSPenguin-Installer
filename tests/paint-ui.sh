@@ -93,6 +93,9 @@ d3d_hash=$(sha "$sys32/d3d11.dll")
 sed -e "s/e3c1178eb7f0dd59f91bcfcc257549e5b9cfdb5e8508719293de7f8704f53160/$dxgi_hash/" \
     -e "s/0a203b6255c893430f0a8461c618962df04e62aa41538d5a875b21868317cf9f/$d3d_hash/" \
     install.sh > "$tmp/install.sh"
+if run --paint-idle --dry-run; then exit 1; fi
+grep -q 'Run --update first' "$tmp/log"
+grep -F 'export WINEDLLOVERRIDES=' install.sh | grep -F '*dxgi' >> "$launcher/csp-launch.sh"
 run --paint-idle --dry-run
 [[ ! -e $local_dxgi ]]
 if run --paint-idle --restore-ui || run --update --restore-idle; then exit 1; fi
@@ -123,6 +126,11 @@ ln -s missing "$local_dxgi"
 if run --paint-idle || run --restore-idle; then exit 1; fi
 [[ -L $local_dxgi ]]
 rm "$local_dxgi"
+ln -s "$PWD/patches/paint-idle/dxgi.dll" "$local_dxgi"
+if run --paint-idle || run --restore-idle || run --dry-run; then exit 1; fi
+grep -q 'symlinked DXGI' "$tmp/log"
+[[ -L $local_dxgi ]]
+rm "$local_dxgi"
 run --paint-idle
 run --paint-idle
 run --restore-idle --dry-run
@@ -146,6 +154,7 @@ if bash "$tmp/menu.sh" --update-wine > "$tmp/log" 2>&1 <<< 2; then exit 1; fi
 grep -q 'before reinstalling' "$tmp/log"
 [[ $(sha "$sys32/dxgi.dll") == "$dxgi_hash" && $(sha "$sys32/d3d11.dll") == "$d3d_hash" ]]
 rm "$sys32/d3d11.dll"
+rm "$launcher/csp-launch.sh"
 run --restore-idle
 run --restore-idle
 [[ ! -e $local_dxgi && ! -e $dir/DXGi.DLL && -z $(find "$dir" -name '.paint-idle.*' -print -quit) ]]

@@ -1085,7 +1085,8 @@ if [[ ${1:-} == --wined3d ]]; then
     shift
 fi
 if [[ ${CSP_RENDERER:-} == wined3d ]]; then
-    export WINEDLLOVERRIDES="dxgi,d3d11,d3d10core=b${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
+    # Wine takes the last rule for each key. Cover system32 and local DXGI.
+    export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+$WINEDLLOVERRIDES;}dxgi,*dxgi,d3d11,d3d10core=b"
 fi
 args=()
 if (( $# )); then
@@ -1475,6 +1476,8 @@ _switch_paint_idle() {
     if [[ ! -f $CSP_INSTALL_PATH || -L $CSP_INSTALL_PATH || $(_detect_installed_wine) != 11.4 ]] || ! _wine_runtime_ready "$WINE_DIR"; then
         die 'Paint idle mode requires an existing Paint installation with Wine 11.4.'
     fi
+    grep -Fq 'dxgi,*dxgi,d3d11,d3d10core=b"' "$LAUNCH_SCRIPT" ||
+        die 'Run --update first to enable WineD3D with a Paint-local DXGI library.'
     (( ! ${#d3d[@]} )) || die "Conflicting local DLL: ${d3d[0]}"
     if (( ${#sys_dxgi[@]} != 1 || ${#sys_d3d[@]} != 1 )) || [[ ! -f ${sys_dxgi[0]} || ! -f ${sys_d3d[0]} ]] ||
         ! _sha256_matches "${sys_dxgi[0]}" e3c1178eb7f0dd59f91bcfcc257549e5b9cfdb5e8508719293de7f8704f53160 ||

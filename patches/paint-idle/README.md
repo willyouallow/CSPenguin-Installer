@@ -4,7 +4,7 @@ This directory contains an **altered x86-64 build** of [DXVK v3.1.1](https://git
 
 ## Scope and rollback
 
-Close Paint. From the checkout root run `./install.sh --paint-idle`. This installs `dxgi.dll` alongside `CLIPStudioPaint.exe`. The installer checks the hashes of the original x64 DXVK 3.1.1 pair in `system32` and refuses to overwrite an existing custom DLL. It leaves the system libraries, the manager directory, `dxvk.conf` and registry alone. DXVK passes private C++ objects between DXGI and D3D11; do not mix DXVK versions.
+Close Paint. From the checkout root run `./install.sh --paint-idle`. If the installer reports an older launcher, run `./install.sh --update` first so the WineD3D shortcut also overrides a local DXGI file. The idle option installs `dxgi.dll` alongside `CLIPStudioPaint.exe`. It checks the hashes of the original x64 DXVK 3.1.1 pair in `system32` and refuses to overwrite an existing custom DLL. It leaves the system libraries, the manager directory, `dxvk.conf` and registry alone. DXVK passes private C++ objects between DXGI and D3D11; do not mix DXVK versions.
 
 To compare both waits with the same DLL, exit Paint and launch once with `DXVK_CSP_VBLANK=0 ~/.local/share/cspenguin/csp-launch.sh`. This setting applies at process startup. The patch recognizes only `CLIPStudioPaint.exe` and `CLIPStudio.exe`. The installer places the file only in Paint’s directory. The manager does not need it to launch Paint via Draw.
 

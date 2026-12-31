@@ -513,11 +513,11 @@ grep -Fq "Exec=\"$launcher/csp-launch.sh\" --winecfg" "$XDG_DATA_HOME/applicatio
 echo 'ok: default Wine drives skip winepath; remapped drives, relative paths and winecfg use the bundle'
 
 grep -Fq "Exec=\"$launcher/csp-launch.sh\" --wined3d" "$entries/clipstudiopaint.desktop"
-WINEDLLOVERRIDES='example=n' DISPLAY='' "$launcher/csp-launch.sh" --wined3d "$file" "$other"
-[[ $(<"$HOME/overrides") == 'dxgi,d3d11,d3d10core=b;example=n' ]]
+WINEDLLOVERRIDES='example=n;*dxgi=n' DISPLAY='' "$launcher/csp-launch.sh" --wined3d "$file" "$other"
+[[ $(<"$HOME/overrides") == 'example=n;*dxgi=n;dxgi,*dxgi,d3d11,d3d10core=b' ]]
 diff -u <(printf '%s\n' 3 "Z:${file//\//\\}" "Z:${other//\//\\}") "$HOME/args"
 CSP_RENDERER=wined3d WINEDLLOVERRIDES='' DISPLAY='' "$launcher/csp-launch.sh"
-[[ $(<"$HOME/overrides") == 'dxgi,d3d11,d3d10core=b' ]]
+[[ $(<"$HOME/overrides") == 'dxgi,*dxgi,d3d11,d3d10core=b' ]]
 WINEDLLOVERRIDES='example=n' DISPLAY='' "$launcher/csp-launch.sh"
 [[ $(<"$HOME/overrides") == 'example=n' ]]
 echo 'ok: WineD3D is opt-in, keeps unrelated overrides and passes drawings through'
