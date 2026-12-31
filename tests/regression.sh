@@ -346,17 +346,31 @@ assets=(patches/dcomp/{dcomp,libwinpthread-1}.dll patches/fonts/wqy-microhei.ttc
         patches/x86_64-unix-wine11.4/winegstreamer.so)
 cp --parents "${assets[@]}" "$cache/"
 rev=$(sed -n 's/^ASSET_REV=//p' install.sh)
+cp patches/thumbnailer/clip-thumbnailer "$cache/patches/thumbnailer/clip-thumbnailer-$rev"
+rel=patches/dcomp/dcomp.dll
+echo old > "$cache/$rel"
+echo old > "$sys32/dcomp.dll"
+echo old > "$launcher/dcomp.dll"
+url="https://raw.githubusercontent.com/willyouallow/CSPenguin-Installer/$rev/$rel"
+TEST_ASSET_URL="$url" TEST_ASSET_BODY="$rel" bash -s -- -u < install.sh > "$tmp/update"
+cmp "$rel" "$cache/$rel-$rev"
+cmp "$rel" "$sys32/dcomp.dll"
+cmp "$rel" "$launcher/dcomp.dll"
+echo 'ok: standalone update skips the old dcomp cache and upgrades both DLL copies'
+
 for rel in "${assets[@]}"; do
     case $rel in
         *.ttc) target="$WINEPREFIX/drive_c/windows/Fonts/${rel##*/}" ;;
         *.so) target="$runtime/lib/wine/x86_64-unix/${rel##*/}" ;;
         *.dll) target="$sys32/${rel##*/}" ;;
     esac
-    echo corrupt > "$cache/$rel"
+    cached="$cache/$rel"
+    if [[ $rel == patches/dcomp/dcomp.dll ]]; then cached+="-$rev"; fi
+    echo corrupt > "$cached"
     if bash -s -- -u < install.sh &> "$tmp/error"; then exit 1; fi
     grep -Fq "$rel checksum mismatch (SHA-256)" "$tmp/error"
     cmp "$rel" "$target"
-    cp "$rel" "$cache/$rel"
+    cp "$rel" "$cached"
 done
 echo 'ok: standalone update rejects corrupt cached DLLs, shared library and font before copying'
 
@@ -374,7 +388,6 @@ cmp "$rel" "$runtime/lib/wine/x86_64-unix/winegstreamer.so"
 mkdir -p "$tmp/checkout/patches/dcomp"
 cp install.sh "$tmp/checkout/"
 echo 'local build' > "$tmp/checkout/patches/dcomp/dcomp.dll"
-cp patches/thumbnailer/clip-thumbnailer "$cache/patches/thumbnailer/clip-thumbnailer-$rev"
 TEST_ASSET_URL="$url" TEST_ASSET_BODY="$rel" bash "$tmp/checkout/install.sh" -u > "$tmp/update"
 [[ $(<"$sys32/dcomp.dll") == 'local build' && ! -e "$tmp/checkout/$rel" ]]
 cmp "$rel" "$cache/$rel"

@@ -157,12 +157,12 @@ run() {
 }
 
 # Standalone installs must use the same patch set as this checkout.
-ASSET_REV=054667f2587c753cdad50d2e7f7837e6ba25c51b
+ASSET_REV=0f4ca63581184fbdb1aac0e3f07d5b3d7b9c49a4
 GH_RAW="https://raw.githubusercontent.com/$REPO/$ASSET_REV"
 
 # SHA-256 of the blobs at ASSET_REV. --update can also repair Wine 10.20.
 declare -A ASSET_SHA256=(
-    [patches/dcomp/dcomp.dll]=26a9da42f04c1bb122f024b89efbcc899c32e2681866887bd02571e1979daef4
+    [patches/dcomp/dcomp.dll]=27e4cdbcd82f0aa8f874782d6abcab22d6466e9b06535df921448f3c56df2995
     [patches/dcomp/libwinpthread-1.dll]=6d1cc25ce73fbc57c14abab949d4a76c6994335d7287caa2790488bef922d676
     [patches/fonts/wqy-microhei.ttc]=e4bca8df123ce01b104780f576ea1a58b9a5ff1662a91124b6d3180cb6c88212
     [patches/thumbnailer/clip-thumbnailer]=283e153f6904153dec34a12c716a239375f39878c5ce1320b0529b9e153404d4
@@ -1249,14 +1249,15 @@ _install_runtime_patches() {
     local dcomp pthread
     local font_name="WenQuanYi Micro Hei" font_file="wqy-microhei.ttc"
     local VIDEO_PATCHED=0 CJK_READY=0
-    fetch_asset "patches/dcomp/dcomp.dll" dcomp
+    # Older standalone installs cached a different DLL under the plain name.
+    fetch_asset "patches/dcomp/dcomp.dll" dcomp "-$ASSET_REV"
     fetch_asset "patches/dcomp/libwinpthread-1.dll" pthread
     [[ -s "$dcomp" && -s "$pthread" ]] || die "missing dcomp.dll or libwinpthread-1.dll"
     [[ -d $SYS32 && -d $LAUNCHER_DIR ]] || mkdir -p "$SYS32" "$LAUNCHER_DIR"
     _copy_patch "$dcomp" "$LAUNCHER_DIR/dcomp.dll"
     _copy_patch "$dcomp" "$SYS32/dcomp.dll"
     _copy_patch "$pthread" "$SYS32/libwinpthread-1.dll"
-    ok "dcomp.dll (login/store panels)"
+    ok "dcomp.dll (Paint font cache and login/store panels)"
     _install_patches
     if (( ! UPDATE_WINE )); then install_cjk_font_fix; fi
     _runtime_registry | run "$WINE_BIN" regedit /S - || die "could not apply Wine registry settings"
@@ -1757,7 +1758,7 @@ ok "windows version: win10"
 ok "dll overrides + dxvk.conf"
 
 if [[ $DRY_RUN -eq 1 ]]; then
-    ok "dcomp.dll (login/store panels)"
+    ok "dcomp.dll (Paint font cache and login/store panels)"
     ok "mfplat + winegstreamer (video export)"
     ok "CJK font: WenQuanYi Micro Hei (dry run)"
 fi

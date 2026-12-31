@@ -30,6 +30,17 @@ Unless marked as hardware tests, the measurements below used llvmpipe. The insta
 - **Preparing a file path:** with a running Wine server, the launcher took 119.84 ms with `winepath` and 2.15 ms with default drive mapping (medians of 12 runs each). Both produced the same Windows path. The timer stopped before launching Paint.
 - **Launching Paint:** in six interleaved runs with a 3840 × 2160 `.clip` in the virtual desktop, the median time to the canvas was 19.78 s with the launcher from `4fd412c` and 19.72 s with the changes. This includes a fixed delay for choosing the edition. The grade dialog was covered in all three baseline runs and visible in all three runs with the helper. The timing difference was smaller than the run-to-run variation.
 
+### Paint startup with DirectWrite
+
+In a diagnostic run, Wine 11.4 built the shared system font collection 43 times while starting Paint EX 5.0.4. Keeping a reference on Paint’s DirectComposition device reduced that to two. The device releases the reference when destroyed. The change uses Wine’s existing `dwrite.dll` and leaves font files and Fontconfig alone.
+
+For timings we used stock Wine 11.4, DXVK and a copy of the installation in a private Niri/Xwayland session on Fedora 44 (Core i7-7700HQ, power saver). We alternated `CSP_FONT_CACHE=0` and the default with the same DLL. Each run started a new Paint process with a persistent wineserver. Times below are medians from the launcher invocation, including the test’s selection of EX when the grade chooser appeared. The installed launcher leaves that choice to the user.
+
+- **Launch without a file argument, GeForce GTX 1050 Ti:** three runs per setting. The main window appeared in 28.9 → 7.4 s. The workspace controls were visible in 52.0 → 26.0 s (ranges 51.1–56.2 and 25.3–27.3 s). On the first run Paint also opened a blank canvas. We then opened a test image, drew a stroke and undid it in each session.
+- **Launch with a 4096 × 3072 PNG, Intel HD Graphics 630:** five runs per setting across two sessions. The main window appeared in 25.0 → 6.9 s, the canvas in 47.9 → 31.5 s and the first visible mouse stroke in 48.3 → 32.1 s (ranges 44.2–55.7 and 28.1–32.8 s). Undo restored the sampled pixels in every run. In the first session the test shell reported a quoting error after all six editor exits and timing records; the second session completed cleanly.
+
+The [DirectWrite integration test](../tests/font-collection.cpp) compared localized names and face counts for all 233 families in this prefix. Output matched with caching on, with caching off and with the test executable renamed. The additional reference disappeared after releasing the device. Restart Paint after installing fonts during a session.
+
 ### Cold file cache
 
 On an NVMe drive with Btrfs, we compared the login script from `cd385cf` with the version that also reads the Paint executable and five large DLLs. We used an isolated copy of Paint EX 5.0.4 and identified 30 local DLLs in its import table. Before each run we evicted only those 31 test files from the page cache with `POSIX_FADV_DONTNEED` and checked with `mincore` that no pages remained resident. Each result is the median of nine runs per version, alternating the order.

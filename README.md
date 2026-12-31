@@ -6,6 +6,7 @@
 
 ## Why use this fork?
 
+- **Start Paint faster.** Reusing Wine’s font list cut the median time to the first stroke from 48.3 to 32.1 seconds on [our Paint EX 5.0.4 test system](docs/upstream-issues.md#paint-startup-with-directwrite). The gain depends on your fonts and hardware.
 - **Keep dialogs in view.** If **Save As** opens behind Paint, the [window helper](#windows-and-menus) brings it to the front inside Wine’s virtual desktop. We tested this on Niri with Xwayland.
 - **Browse and open drawings.** Select several `.clip` files to open them as tabs. In [our thumbnail test](docs/upstream-issues.md#launcher-previews-and-updates), generating a preview of a 3840 × 2160 drawing took 4.9 ms, down from 13.8 ms.
 - **Reduce idle CPU usage.** If Paint keeps the CPU busy even after you stop drawing, try [WineD3D](#startup-and-brushes) for one session. DXVK remains the default.
@@ -116,7 +117,7 @@ This will migrate any old rules previous versions created and apply the current 
 4. DXVK + VKD3D
 5. WebView2 Runtime (silent standalone installer). Reinstalling CSP reuses the registered runtime if its matching executable exists.
 6. Wine Gecko (the MSHTML/IE engine) installed into the prefix, so any IE-based UI renders instead of showing a blank/grey page
-7. dcomp.dll + libwinpthread-1.dll, a DirectComposition shim + dependency so WebView2 panels render correctly
+7. `dcomp.dll` for WebView2 panels and Paint’s font cache, plus `libwinpthread-1.dll` for compatibility
 8. mfplat/mfreadwrite/winegstreamer patches for timelapse/video export
 9. `.clip` file thumbnails via a native thumbnailer binary (must be enabled in your file manager — on Dolphin/KDE: _Configure Dolphin → Interface → Previews_ → tick "Clip Studio Paint File", then restart Dolphin)
 10. `.clip` file association so double-clicking opens CSP
@@ -124,6 +125,8 @@ This will migrate any old rules previous versions created and apply the current 
 12. An optional wineserver service that caches Paint and brush data at login. The launcher skips the library scan when opening a drawing.
 
 ## Startup and brushes
+
+**Font list at startup:** [Update](#updating) to enable the cache. Paint reuses the full DirectWrite font collection in memory. If you install a font while Paint is open, restart Paint to refresh the list. To compare startup times or troubleshoot a missing font, close Paint and run `CSP_FONT_CACHE=0 ~/.local/share/cspenguin/csp-launch.sh` for one session.
 
 **High CPU usage with a canvas open:** close all Paint windows, then choose **Launch Paint with WineD3D** from the Paint shortcut's context menu. From a terminal, run:
 
