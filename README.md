@@ -73,6 +73,8 @@ Run `bash debug.sh --compat` to print the saved Wine profiles and check the Linu
 
 Close Clip Studio and Paint and back up your materials and settings first. If you used a custom `WINEPREFIX`, export it in the same terminal. The update refreshes your launchers, shortcuts, patches, configuration and fonts without downloading Wine or Paint again.
 
+Keep your prefix outside `~/.local/share/cspenguin` and the `csp-install` download cache. Installation and removal stop if they find a prefix inside those directories. Run one installer operation at a time. Updates preserve existing `dxvk.conf` files (including empty files and links), Source Han Sans and personal font substitutions. The installer seeds the default font mappings only in a fresh prefix.
+
 ```bash
 ./install.sh --update
 ```
@@ -105,7 +107,9 @@ Or via curl:
 curl -fsSL https://raw.githubusercontent.com/willyouallow/CSPenguin-Installer/main/install.sh | bash -s -- --update-wine
 ```
 
-This installs the Wine version tested with the bundled patches. If you installed Paint in a custom prefix, set `WINEPREFIX` to that directory before running either update command. The installer checks for Paint there before replacing Wine. If a required component such as `ntdll.so` or `kernel32.dll` is missing or empty, `--update-wine` verifies the archive and extracts Wine again.
+This installs the Wine version tested with the bundled patches. If you installed Paint in a custom prefix, set `WINEPREFIX` to that directory before running either update command. The installer checks for Paint there before replacing Wine. If a required component such as `ntdll.so`, `win32u.so` or `kernel32.dll` is missing or empty, `--update-wine` verifies the archive and extracts Wine again. With a verified backup from `--paint-ui`, try `--restore-ui` first for a missing or empty `win32u.so`.
+
+During a Wine replacement the installer pauses the active pre-warm service. It keeps the previous bundle until FreeType, patches, launchers and registry import succeed, then resumes the service. A failed update restores replaced libraries and launcher files. Keep a separate backup of the prefix: this rollback does not undo registry writes, Windows setup actions or a power loss.
 
 Wine repair refreshes the launcher scripts. To add the WineD3D and Wine configuration actions to an older desktop shortcut, run `./install.sh --update` as well.
 
@@ -176,11 +180,15 @@ If the login pre-warm service is running, log out and back in after installing o
 
 The installer backs up `wineserver` and `win32u.so` before replacing them. To restore both original files, run `./install.sh --restore-ui` or replace `--paint-ui` with `--restore-ui` in the command above. [Source, build and compatibility notes](patches/paint-ui/README.md)
 
+**Pen pressure:** run `bash debug.sh --tablet` with the tablet connected. It checks which styluses and pressure axes XInput exposes without launching Wine or changing the devices. On Wayland this shows the XWayland view. Check Wintab in Paint’s **Preferences → Tablet**, then compare light and firm strokes with a pressure-sensitive brush. A visible axis alone cannot confirm working pressure in Paint.
+
 ## Startup and brushes
 
 **Font list at startup:** [Update](#updating) to enable the cache. Paint reuses the full DirectWrite font collection in memory. If you install a font while Paint is open, restart Paint to refresh the list. To compare startup times or troubleshoot a missing font, close Paint and run `CSP_FONT_CACHE=0 ~/.local/share/cspenguin/csp-launch.sh` for one session.
 
 **Lower CPU use with DXVK 3.1.1:** close Paint and run `./install.sh --paint-idle` from a checkout. If you have an older launcher, run `./install.sh --update` first. The optional [modified DXGI library](patches/paint-idle/README.md) lets the CPU sleep longer while waiting for the next refresh. It lives beside Paint and keeps the original system DLLs. Run `./install.sh --restore-idle` to remove it before upgrading DXVK or reinstalling. This option requires the original x64 DXVK 3.1.1 pair and Wine 11.4.
+
+Both update commands check the system DXVK pair when the optional Paint DLL is present. If the versions conflict, `--restore-idle` can remove the verified local DLL even without a working download cache, launcher or Wine bundle.
 
 **WineD3D:** close all Paint windows, then choose **Launch Paint with WineD3D** from the Paint shortcut's context menu. From a terminal, run:
 

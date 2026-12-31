@@ -37,6 +37,10 @@ Unless marked as hardware tests, the measurements below used llvmpipe. The insta
 
 **DirectComposition:** The [lifetime test](../tests/dcomp-lifetime.cpp) reproduced an extra target reference with the previous DLL. The new DLL released both visual trees and their D3D11 textures when the last owner let go. It also passed the 233-family font test. The old DLL wrote six lines (505 bytes) to a fresh debug log; the new one created no log by default. We did not measure a reduction in the manager’s working set.
 
+**Concurrent device creation:** the shim now serializes changes to the single composition entry and leaves the two ordinary swap-chain functions alone. The [concurrency test](../tests/dcomp-concurrent.cpp) created 1,536 devices across 12 threads on each GPU, checked the ordinary function pointers and memory protection, then obtained a texture from a composition swap chain. This covers a possible race; we did not reproduce a corresponding crash in CSP. In instrumented offline runs through Projects and Manage Materials, neither GPU logged a call to the shim’s texture copy path. We have no evidence that skipping the row copy would speed up previews.
+
+With the updated DLL and [dialog helper](../tests/dialogs.py), all 13 manager snapshots matched the preceding build on each GPU. Draw recovered from three forced overlaps with keyboard focus unchanged. The private Xwayland tests also cover a child dialog slipping below its parent, a change to `WM_TRANSIENT_FOR` while mapped and cyclic ownership hints.
+
 In the first offline comparisons on Intel and NVIDIA with 5.0.4, all 13 snapshots of the manager, including Home, Projects, Materials and the sync notice, matched the previous DLL’s Intel run pixel for pixel. In a follow-up run, the background behind the initial notice differed while Home was loading. The notice itself and all 12 views after dismissal still matched.
 
 We tested **CLIP STUDIO 5.0.4** (`CLIPStudio.exe`, the Projects and Manage Materials manager). A Wine trace showed DirectWrite releasing its last reference to the system font collection 16 times before the first window appeared. With the [font cache](../README.md#clip-studio-startup), we saw one such release by the time the sync notice appeared. The [font test](../tests/font-collection.cpp) found the same localized names and face counts for all 233 families with caching off and on.
@@ -72,6 +76,19 @@ We tested Paint EX 5.0.4 in an isolated copy of the installation on Fedora 44, a
 On the **GeForce GTX 1050 Ti**, we repeated the test in the order on, off, on. DXVK logged device creation on the NVIDIA GPU each time. Median time to the brush icon was 129, 727 and 192 ms respectively (nine switches per launch). Opening the next PNG took 3.46, 3.61 and 3.88 s respectively. These three runs support the tool-switching result but show no consistent improvement in file loading. All three runs produced identical canvas and palette samples after brush selection, zoom and fit.
 
 **Compatibility:** the [Win32 test](../tests/window-properties.c) exercises property changes from another process, 300 alternating writes and removals from another thread, integer atoms, long names and destroyed windows. We ran it with the modified pair, a stock server and modified client, and a modified server and stock client. Both mixed combinations passed and used the slower server path. The [installer test](../tests/paint-ui.sh) covers repeated installation, a failed second rename, invalid backups and restoring the original binaries without a download.
+
+### First stroke after returning to a brush
+
+We tested two per-launch settings in separate offline copies of Paint 5.0.4 on the same Core i7-7700HQ with the Wine property cache and Paint-local DXGI enabled. Tool Group stayed visible. The 1600 × 1000 virtual desktop displayed a 4096 × 3072 PNG. We verified `dxgi.maxFrameLatency = 1` in DXVK's effective configuration and `uclamp.min = 512` in the Paint thread's Linux scheduler diagnostics. The median sampled CPU frequency across cores after each cycle was about 900 MHz in all modes. Those samples do not capture the clock throughout a stroke.
+
+Each run included 25 eraser-to-brush switches. About 28 ms after `B`, we pressed the mouse button, moved 260 screen pixels and released it. We measured time from `B` until more than 20 dark pixels appeared in a 50 × 12 region midway through the stroke, then checked that Undo cleared the region. This includes input scheduling and X11 sampling. Physical pen latency and monitor presentation remain unmeasured.
+
+We used two launches per mode per GPU, in mirrored order. The figures below give the median and nearest-rank p95 in milliseconds for 50 strokes per mode. Results are listed in the order **default, DXVK queue limit, CPU clamp**.
+
+- **Intel HD 630:** 128.0/148.0, 121.9/141.7 and 122.9/144.0 ms. Median zoom-to-fit took 36.5, 54.5 and 53.9 ms (12 samples per mode).
+- **GeForce GTX 1050 Ti:** 127.6/147.4, 129.6/144.8 and 129.4/147.6 ms. Median zoom-to-fit took 47.7, 52.7 and 31.8 ms. The clamp's two per-run zoom-to-fit medians varied from 30.1 to 56.5 ms.
+
+All 300 strokes and their Undo events reached the test thresholds. After settling, 299 strokes had 50 dark pixels in the sample; one Intel run with the queue limit had 26. The cause is unknown. Brush selection, zoom and fit screenshots matched across modes. Neither experiment improved the first stroke consistently across GPUs, so both settings remain unchanged.
 
 ### Cold file cache
 
