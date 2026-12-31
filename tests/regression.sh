@@ -374,7 +374,8 @@ bash -n "$launcher/clipstudio-launch.sh"
 cat > "$tmp/bin/xprop" <<'EOF'
 #!/bin/bash
 echo "xprop $*" >> "$CALLS"
-echo "_NET_SUPPORTED(ATOM) = _NET_WM_STATE"
+echo "_NET_SUPPORTED(ATOM) = _NET_WM_STATE, _NET_CLIENT_LIST_STACKING"
+echo "_NET_CLIENT_LIST:  no such atom on any window."
 EOF
 ln -s /usr/bin/false "$tmp/bin/wmctrl"
 chmod +x "$tmp/bin/xprop"
@@ -464,6 +465,8 @@ rm "$tmp/bin/wmctrl" "$HOME/pid"
 cat > "$tmp/bin/wmctrl" <<'EOF'
 #!/bin/bash
 if [[ $1 == -lpx ]]; then
+    # An existing window from the same executable may also pass the maps check.
+    echo "0x0000002a 0 $(cat "$HOME/pid") clipstudiopaint.exe.clipstudiopaint.exe host old canvas"
     echo '0x25 0 1234567 clipstudiopaint.exe.clipstudiopaint.exe host another prefix'
     echo "0x27 0 $(cat "$HOME/pid") other.other host unrelated window"
     echo "0x28 0 $(cat "$HOME/pid") clipstudiopaint.exe.clipstudiopaint.exe host Save As"
@@ -475,13 +478,17 @@ EOF
 cat > "$tmp/bin/xprop" <<'EOF'
 #!/bin/bash
 case "$*" in
-    '-root _NET_SUPPORTED') echo '_NET_SUPPORTED(ATOM) = _NET_CLIENT_LIST' ;;
+    '-root _NET_SUPPORTED'*)
+        echo '_NET_SUPPORTED(ATOM) = _NET_CLIENT_LIST'
+        if [[ $* == *' _NET_CLIENT_LIST' ]]; then
+            echo '_NET_CLIENT_LIST(WINDOW): window id # 0x2, 0x2a, 0x26a'
+        fi ;;
     '-root -spy _NET_CLIENT_LIST')
         while [[ ! -s "$HOME/pid" ]]; do sleep 0.01; done
-        echo '_NET_CLIENT_LIST(WINDOW): window id # 0x25, 0x26'
+        echo '_NET_CLIENT_LIST(WINDOW): window id # 0x2a, 0x25, 0x26'
         exec sleep 5 ;;
     *'-spy _NET_WM_STATE') echo '_NET_WM_STATE_FULLSCREEN'; exec sleep 5 ;;
-    '-id 0x26 '*) echo '_NET_WM_WINDOW_TYPE_NORMAL' ;;
+    '-id 0x26 '*|'-id 0x0000002a '*) echo '_NET_WM_WINDOW_TYPE_NORMAL' ;;
     *) echo '_NET_WM_WINDOW_TYPE_DIALOG' ;;
 esac
 EOF
@@ -496,7 +503,7 @@ if command -v python3 >/dev/null; then
     TEST_WATCHER=mapped timeout 4 "$launcher/csp-launch.sh" || status=$?
     [[ $status == 19 && $(<"$HOME/fullscreen") == '-ir 0x26 -b remove,fullscreen' ]]
 fi
-echo 'ok: EWMH events target only the newly launched Wine process'
+echo 'ok: EWMH events target only new Paint windows, including a separate Wine child PID'
 
 # The interactive installer reads /dev/tty, including when invoked via curl.
 # Supply a private terminal and exercise failure, installation and reinstall.

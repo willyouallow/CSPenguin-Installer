@@ -56,6 +56,13 @@ Compared with `5381c8a` on the same machine:
 - **CLIP thumbnails:** on the 3840 × 2160 drawing saved by Paint, the shipped binaries produced byte-identical 256 × 144 PNGs. Over 31 alternating runs on one CPU, median runtime fell from 13.76 to 4.91 ms and peak resident memory from 13.3 to 4.9 MiB. With a synthetic 4096 × 4096 RGB preview (13 runs), runtime fell from 331.6 to 51.5 ms and peak resident memory from 116.9 to 4.8 MiB. These timings include process startup and writing the output. The dimensions of a document and its embedded preview can differ substantially.
 - **Repeat `--update`:** 1.400 → 0.243 s (nine timed runs per version, warm local checkout and wineserver, no downloads, `systemctl` stubbed). The installer applies registry settings in a single import and skips redundant desktop cache refreshes. Changed DLL overrides, service values and font substitutions were checked with Wine's `reg query` on a disposable prefix.
 
+### Opening another drawing and moving dialogs
+
+Compared the generated scripts with `73dfc49` on a private Xwayland display under Weston with Pixman. These tests used synthetic windows matching Paint's X11 properties. The host failed to create threads during the separate Paint launch tests, so we have no new measurements of time to canvas, brush switching or the first stroke.
+
+- **Moving a dialog:** moved a nested dialog 250 times at 4 ms intervals, then raised the main window and checked that both dialogs returned to the front. We counted the helper's stacking queries from startup through the final restack. Over three runs per version, a single launch went from 255–256 queries to 6–7. With two overlapping launches, the combined count went from 509–510 to 6–7. The helper skips repeated moves when the neighboring window stays the same. On filesystems that support `flock`, only one helper at a time connects to X11 for that installation.
+- **Separate windows:** used `xprop` and `wmctrl` with two fullscreen windows belonging to the same test process. The old launcher sent the request to leave fullscreen to the existing window in both runs. The updated launcher sent it to the new window in both runs. We also checked that the virtual desktop helper exits after switching to native windows, including when the window manager adds a frame.
+
 ## What to test first
 
 1. **Protect existing work.** Use disposable copies. Compare drawings, brushes, settings, unrelated Wine prefixes and KWin rules before and after updates, interrupted installs and removal. Check downloaded files against trusted releases before running them.

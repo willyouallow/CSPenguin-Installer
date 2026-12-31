@@ -831,8 +831,18 @@ _save_launcher() { _save_text "$1" 755 backup; }
 _write_dialog_helper() {
     _save_launcher "$LAUNCHER_DIR/csp-dialogs.py" <<'PYEOF'
 #!/usr/bin/env python3
+import fcntl
 import os
 import sys
+
+# Wine may forward a second launch to the running Paint. Only one helper
+# should load Xlib. Wait in the background so either launcher can outlive
+# the other; the launcher stops its own helper when Wine exits.
+try:
+    guard = open(__file__, 'rb')
+    fcntl.flock(guard, fcntl.LOCK_EX)
+except OSError:
+    pass  # File locking is optional on network home directories.
 
 try:
     from Xlib import X, display, error
@@ -867,6 +877,7 @@ def watch(desktop, pid):
     root.change_attributes(event_mask=0)
     main = None
     popups = set()
+    last_stack = None
     pending = desktop.query_tree().children
     while True:
         # A resize can queue dozens of ConfigureNotify events. Only new maps
@@ -877,14 +888,21 @@ def watch(desktop, pid):
             events.extend(d.next_event() for _ in range(min(63, d.pending_events())))
             for event in events:
                 w = getattr(event, 'window', None)
+                if event.type == X.ConfigureNotify:
+                    # A drag changes geometry, but usually leaves the window
+                    # immediately below this one (above_sibling) unchanged.
+                    position = (w, event.above_sibling)
+                    if position != last_stack and (w == main or w in popups):
+                        dirty = True
+                    last_stack = position
+                    continue
+                last_stack = None
                 if event.type == X.DestroyNotify and w == main:
                     return
                 if event.type in (X.UnmapNotify, X.DestroyNotify):
                     popups.discard(w)
                 elif event.type == X.MapNotify:
                     pending.append(w)
-                elif event.type == X.ConfigureNotify and (w == main or w in popups):
-                    dirty = True
         for w in pending:
             try:
                 if prop(w, pid_atom) != pid or w.get_attributes().map_state != X.IsViewable:
@@ -938,9 +956,9 @@ def run():
                 pid = prop(w, pid_atom)
                 if not pid or not is_paint(pid):
                     continue
-                # A running wineserver can flush user.reg a few seconds after
-                # winecfg switches back to native windows.
-                if parent == root and w.get_wm_name() == 'CLIP STUDIO PAINT':
+                # After winecfg switches to native windows, user.reg may be
+                # stale and the WM may already have put Paint inside a frame.
+                if parent not in desktops and w.get_wm_name() == 'CLIP STUDIO PAINT':
                     return
                 if parent in desktops:
                     for other in desktops - {parent}:
@@ -1057,13 +1075,23 @@ fi
 # Some XWayland bridges (including xwayland-satellite) do not expose
 # _NET_CLIENT_LIST. Never start a polling loop on those displays.
 if ! command -v wmctrl >/dev/null ||
-   [[ $(xprop -root _NET_SUPPORTED 2>/dev/null) != *"_NET_CLIENT_LIST"* ]]; then
+   ! root_props=$(xprop -root _NET_SUPPORTED _NET_CLIENT_LIST 2>/dev/null) ||
+   [[ ! ${root_props%%$'\n'*} =~ [[:space:]]_NET_CLIENT_LIST(,|$) ]]; then
     exec "$wine_bin" "$CSP_EXE" "${args[@]}"
 fi
 
 "$wine_bin" "$CSP_EXE" "${args[@]}" &
 WINE_PID=$!
 (
+    # Wine may forward an open request to an existing Paint instance. Its
+    # windows also map CSP_EXE, but their fullscreen state belongs to the user.
+    # xprop prints unpadded XIDs while wmctrl prints eight hex digits.
+    declare -A previous=()
+    read -ra window_ids <<< "${root_props#*$'\n'}"
+    for id in "${window_ids[@]}"; do
+        id=${id%,}
+        [[ $id =~ ^0x[[:xdigit:]]{1,8}$ ]] && previous[$((id))]=1
+    done
     # React to window-list changes, then watch only the affected CSP window.
     exec 3< <(exec xprop -root -spy _NET_CLIENT_LIST 2>/dev/null)
     spy=$!
@@ -1072,6 +1100,8 @@ WINE_PID=$!
     while IFS= read -r _ <&3; do
         while read -r wid _ pid class _; do
             [[ ${class,,} == *.clipstudiopaint.exe && $pid =~ ^[0-9]+$ ]] || continue
+            [[ $wid =~ ^0x[[:xdigit:]]{1,8}$ ]] || continue
+            [[ ${previous[$((wid))]+seen} ]] && continue
             [[ $pid == "$WINE_PID" ]] || grep -Fq " $CSP_EXE" "/proc/$pid/maps" 2>/dev/null || continue
             props=$(xprop -id "$wid" _NET_WM_WINDOW_TYPE WM_TRANSIENT_FOR 2>/dev/null)
             [[ $props == *_NET_WM_WINDOW_TYPE_NORMAL* && $props != *'window id #'* ]] || continue

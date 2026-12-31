@@ -1,5 +1,6 @@
 """Exercise the generated dialog helper on a private Weston/Xwayland display."""
 
+import fcntl
 import mmap
 import os
 from pathlib import Path
@@ -76,9 +77,28 @@ def probe():
     with exe.open('rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ):
         helper = subprocess.Popen([sys.executable, '-I', 'csp-dialogs.py', exe])
         expect_stack([tool, orphan, main, modal, foreign])
+        # A forwarded launch may finish before the original, or outlive it.
+        # In the latter case its helper must take over the same desktop.
+        with open('csp-dialogs.py', 'rb') as guard:
+            try:
+                fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                raise AssertionError('helper did not take the installation lock')
+        previous = helper
+        helper = subprocess.Popen(previous.args)
+        previous.terminate()
+        previous.wait(timeout=3)
         main.configure(stack_mode=X.Above)
         expect_stack([tool, orphan, foreign, main, modal])
         nested = window(owner=modal)
+        main.configure(stack_mode=X.Above)
+        expect_stack([tool, orphan, foreign, main, modal, nested])
+        # A restack can follow a sequence of position-only changes.
+        for x in range(8):
+            main.configure(x=x)
+            d.sync()
         main.configure(stack_mode=X.Above)
         expect_stack([tool, orphan, foreign, main, modal, nested])
         # Queue a drag followed by a restack in one server grab. Windows can
@@ -105,13 +125,17 @@ def probe():
             assert event.type not in (X.FocusIn, X.FocusOut, X.ButtonPress, X.ButtonRelease), event
         # A stale user.reg after winecfg may still indicate a virtual desktop.
         desktop.destroy()
-        native = root.create_window(0, 0, 320, 240, 0, X.CopyFromParent)
-        native.set_wm_class('paint', 'CLIPStudioPaint.exe')
-        native.set_wm_name('CLIP STUDIO PAINT')
-        native.change_property(d.intern_atom('_NET_WM_PID'), Xatom.CARDINAL, 32, [os.getpid()])
-        native.map()
-        d.sync()
-        subprocess.run(helper.args, timeout=3, check=True)
+        frame = root.create_window(0, 0, 640, 480, 0, X.CopyFromParent)
+        frame.map()
+        for parent in (root, frame):
+            native = parent.create_window(0, 0, 320, 240, 0, X.CopyFromParent)
+            native.set_wm_class('paint', 'CLIPStudioPaint.exe')
+            native.set_wm_name('CLIP STUDIO PAINT')
+            native.change_property(d.intern_atom('_NET_WM_PID'), Xatom.CARDINAL, 32, [os.getpid()])
+            native.map()
+            d.sync()
+            subprocess.run(helper.args, timeout=3, check=True)
+            native.destroy()
     print('ok: Paint dialog stacking, focus, clicks and helper exit')
 
 

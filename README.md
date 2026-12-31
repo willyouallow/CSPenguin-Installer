@@ -94,6 +94,8 @@ Use **Configure Wine for Paint** in the application shortcut menu or run `~/.loc
 
 If a tiling compositor splits Paint and its popups into separate tiles, try **Graphics → Emulate a virtual desktop** in that configuration. Close Paint and CLIP STUDIO before switching. Wine then manages the menus and dialogs inside one window. With a Wine virtual desktop and Python Xlib installed (`python3-xlib` on Fedora/Debian or `python-xlib` on Arch), the launcher restores covered Paint dialogs above their parent without clicking or selecting anything. To disable the launcher's window workarounds for one run, set `CSP_WINDOW_FIXES=0`.
 
+When you open another drawing, the launcher shares the dialog watcher for that installation. In separate-window mode, the new launcher's X11 fullscreen workaround skips windows that were already open.
+
 **Niri:** [docs/niri.kdl](docs/niri.kdl) is an optional rule for opening Paint or a virtual desktop named `CSP` at full column width. Copy the rule into your Niri configuration, validate it with `niri validate` and reopen Paint. The installer leaves compositor configuration alone outside KDE. Other tiling compositors can match `explorer.exe` and the title prefix `CSP - ` for that desktop. Avoid forcing every `clipstudiopaint.exe` window to maximize: dialogs share that class.
 
 ### Updating KWin Rules
