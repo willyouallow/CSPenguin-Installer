@@ -552,21 +552,37 @@ _try_fetch_patch() {
     fi
 }
 
+STOCK_WINESERVER_SHA=64489e62e6faf2e88daedc3d427c001ec59be10a9fd60191db20370636374c82
 STOCK_WIN32U_SHA=482238c175dfd1b4734ecea41273c4689f3a6b6fdd8e707176c29346801a0db2
+
+# Check both members before an unrelated missing file can trigger a full
+# replacement. A saved UI pair identifies files with known original hashes.
+_check_saved_ui() {
+    local file stock saved=0
+    local -a files=("$1/bin/wineserver" "$1"/lib{,64}/wine/x86_64-unix/win32u.so)
+    # One surviving backup identifies the pair even if its partner was lost.
+    for file in "${files[@]}"; do
+        if [[ -e $file.csp-stock || -L $file.csp-stock ]]; then saved=1; break; fi
+    done
+    (( saved )) || return 0
+    for file in "${files[@]}"; do
+        if [[ ${file##*/} == wineserver ]]; then stock=$STOCK_WINESERVER_SHA; else stock=$STOCK_WIN32U_SHA; fi
+        if [[ -L $file || ( -e $file && ! -f $file ) ]] ||
+           { [[ -s $file ]] && ! _sha256_matches "$file" "$stock" &&
+             ! _sha256_matches "$file" "${ASSET_SHA256[patches/paint-ui/${file##*/}]}"; }; then
+            die "Custom or damaged $file. Move it aside before running --restore-ui or --update-wine."
+        fi
+    done
+}
 
 # Check both installed and staged bundles without starting Wine.
 _wine_runtime_ready() {
-    local dir="$1" file client="$1/lib/wine/x86_64-unix/win32u.so"
+    local dir="$1" file
+    if [[ ${2:-} != restore ]]; then _check_saved_ui "$dir"; fi
     for file in "$dir"/bin/{wine,wineserver,winepath}; do
+        if [[ ${2:-} == restore && $file == */wineserver ]]; then continue; fi
         [[ -f "$file" && -s "$file" && -x "$file" ]] || return 1
     done
-    # A saved UI pair gives us known hashes. Never silently discard an
-    # unrecognized nonempty build when attempting a repair.
-    if [[ ${2:-} != restore && -f $client.csp-stock && -s $client ]] &&
-       ! _sha256_matches "$client" "$STOCK_WIN32U_SHA" &&
-       ! _sha256_matches "$client" "${ASSET_SHA256[patches/paint-ui/win32u.so]}"; then
-        die "Custom or damaged $client. Move it aside before running --restore-ui or --update-wine."
-    fi
     for file in x86_64-unix/{ntdll,winex11,win32u}.so x86_64-windows/{kernel32.dll,winepath.exe}; do
         if [[ ${2:-} == restore && $file == */win32u.so ]]; then continue; fi
         [[ -f "$dir/lib/wine/$file" && -s "$dir/lib/wine/$file" ]] ||
@@ -597,6 +613,7 @@ _finish_wine() {
 # ============================================================
 _extract_wine() {
     local _wine_tar="$1" stage candidate
+    _check_saved_ui "$WINE_DIR"
     _sha256_matches "$_wine_tar" "$WINE_SHA256" || die "Wine ${WINE_VERSION} checksum mismatch (SHA-256). Remove $_wine_tar and retry."
     info "extracting Wine ${WINE_VERSION}..."
     mkdir -p "$LAUNCHER_DIR"
@@ -825,7 +842,7 @@ _save_text() {
     tmp="$_file_stage/new"
     printf '%s' "$body" > "$tmp"
     chmod "$mode" "$tmp"
-    mv -fT -- "$tmp" "$dest"
+    _publish_file "$_file_stage" "$dest"
 }
 
 _save_launcher() { _save_text "$1" 755 backup; }
@@ -1303,28 +1320,69 @@ EOF
 _stage_file() {
     local dest=$1
     _file_stage=$(mktemp -d "${dest%/*}/.csp-update.XXXXXXXX")
-    _file_stages+=("$_file_stage")
-    _file_targets+=("$dest")
+    _file_stages+=("$_file_stage") _file_targets+=("$dest")
     if [[ -e $dest || -L $dest ]]; then
         ln -PT -- "$dest" "$_file_stage/old"
+    fi
+}
+
+_matches_previous() {
+    case $3 in
+        missing) [[ ! -e $1 && ! -L $1 ]] ;;
+        empty) [[ -f $1 && ! -L $1 && ! -s $1 && $1 -ef $2 ]] ;;
+        *) [[ -f $1 && ! -L $1 ]] && _sha256_matches "$1" "$3" && [[ $1 -ef $2 ]] ;;
+    esac
+}
+
+_publish_file() {
+    local stage=$1 dest=$2 previous=${3:-}
+    local -a flags=(-f)
+    if [[ -n $previous ]]; then
+        # Check after all downloads and staging. Newer coreutils can also keep
+        # the exact file displaced by the rename, even if another writer raced us.
+        if [[ $previous == missing ]]; then
+            flags=(-n)
+        elif [[ $(LC_ALL=C mv --help) == *--exchange* ]]; then
+            flags=(--exchange --no-copy)
+        fi
+        _matches_previous "$dest" "$stage/old" "$previous" || die "Wine file changed: $dest"
     else
-        : > "$_file_stage/absent"
+        # A signal can arrive immediately after mv. Track identity and contents
+        # before the rename. The Wine pair is prepared together, below.
+        sha256sum < "$stage/new" > "$stage/digest"
+        ln -T -- "$stage/new" "$stage/incoming"
+    fi
+    mv -T "${flags[@]}" -- "$stage/new" "$dest"
+    if [[ -e $stage/new || -L $stage/new ]]; then
+        _matches_previous "$stage/new" "$stage/old" "$previous" || die "Wine file changed: $dest"
     fi
 }
 
 _finish_files() {
-    local i stage dest
+    local i stage dest old
     for ((i=${#_file_stages[@]}-1; i>=0; --i)); do
         stage=${_file_stages[i]} dest=${_file_targets[i]}
-        if (( $1 )); then
-            if [[ -e $stage/old || -L $stage/old ]]; then
-                if [[ ! $stage/old -ef $dest ]] && ! mv -fT -- "$stage/old" "$dest"; then
-                    echo "Could not restore $dest; original saved in $stage/old" >&2
+        if (( $1 )) && [[ -f $stage/incoming && ( -L $stage/new || ! $stage/new -ef $stage/incoming ) ]]; then
+            if [[ -L $dest || ! $dest -ef $stage/incoming ]] || ! sha256sum --status -c "$stage/digest" < "$dest"; then
+                echo "File changed after publication; keeping $dest and recovery files in $stage" >&2
+                continue
+            fi
+            old="$stage/old"
+            if [[ -e $stage/new || -L $stage/new ]]; then old="$stage/new"; fi
+            if [[ -e $old || -L $old ]]; then
+                if ! mv -fT -- "$old" "$dest"; then
+                    echo "Could not restore $dest; original saved in $old" >&2
                     continue
                 fi
-            elif [[ -f $stage/absent && ! -e $stage/new ]]; then
+            else
                 rm -f -- "$dest" || echo "Could not roll back $dest" >&2
             fi
+        fi
+        # A missing component may have only one good copy left after rollback.
+        if (( $1 )) && [[ $PAINT_UI == --restore-ui && -f $stage/incoming ]] &&
+           { [[ ! -f $dest.csp-stock || -L $dest.csp-stock ]] || ! cmp -s -- "$stage/incoming" "$dest.csp-stock"; }; then
+            echo "Backup changed; original Wine component saved in $stage/incoming" >&2
+            continue
         fi
         rm -rf -- "$stage" || echo "Could not clean up $stage" >&2
     done
@@ -1337,7 +1395,7 @@ _copy_patch() {
     _stage_file "$dest"
     cp -- "$src" "$_file_stage/new"
     cmp -s -- "$src" "$_file_stage/new" || die "Failed to verify copy of $src"
-    mv -fT -- "$_file_stage/new" "$dest"
+    _publish_file "$_file_stage" "$dest"
 }
 
 # Wine's regedit accepts REGEDIT4 on stdin. Import all settings for this
@@ -1444,12 +1502,25 @@ _install_patches() {
     fi
 }
 
+_check_ui_backup() {
+    if [[ ! -f $1 || -L $1 ]] || ! _sha256_matches "$1" "$2"; then
+        die "Invalid original Wine backup: $1"
+    fi
+}
+
 # This operation only replaces the native pair. Never start or stop Wine, run
 # regedit or change a prefix here. Mixed pairs fall back to stock GetProp.
-_switch_paint_ui() (
+_switch_paint_ui() {
     local -a files=("$WINESERVER_BIN" "$WINE_DIR/lib/wine/x86_64-unix/win32u.so")
-    local -a stock=(64489e62e6faf2e88daedc3d427c001ec59be10a9fd60191db20370636374c82 "$STOCK_WIN32U_SHA")
-    local i file rel backup src target libc stage check=''
+    local -a stock=("$STOCK_WINESERVER_SHA" "$STOCK_WIN32U_SHA") stages=() previous=()
+    local i file rel backup src target libc stage check='' alt="$WINE_DIR/lib64/wine/x86_64-unix/win32u.so"
+    if [[ -e $alt || -L $alt || -e $alt.csp-stock || -L $alt.csp-stock ]]; then
+        file=${files[1]}
+        if [[ ! ${file%/*} -ef ${alt%/*} && ( -e $file || -L $file || -e $file.csp-stock || -L $file.csp-stock ) ]]; then
+            die 'Conflicting win32u.so files or backups in lib and lib64. Check both directories first.'
+        fi
+        files[1]=$alt
+    fi
     if [[ $PAINT_UI == --restore-ui ]]; then check=restore; fi
     if [[ ! -f $CSP_INSTALL_PATH || $(_detect_installed_wine) != 11.4 ]] || ! _wine_runtime_ready "$WINE_DIR" "$check"; then
         die 'Paint UI patch requires an existing installation with bundled Wine 11.4.'
@@ -1460,73 +1531,78 @@ _switch_paint_ui() (
             die 'Paint UI binaries require x86-64 Linux with glibc 2.38 or newer.'
         fi
     fi
-    if (( ! DRY_RUN )); then
-        stage=$(mktemp -d "$WINE_DIR/.paint-ui.XXXXXXXX")
-        trap 'rm -rf -- "$stage"' EXIT
-    fi
     for i in 0 1; do
         file=${files[i]}
         rel="patches/paint-ui/${file##*/}"
         backup="$file.csp-stock"
         if [[ -e $backup || -L $backup ]]; then
-            if [[ ! -f $backup || -L $backup ]] || ! _sha256_matches "$backup" "${stock[i]}"; then
-                die "Invalid original Wine backup: $backup"
-            fi
-        fi
-        if [[ $check == restore && $i == 1 && -f $backup && ! -L $file && ( ! -e $file || ( -f $file && ! -s $file ) ) ]]; then
-            info "Restoring missing or empty $file from verified backup"
-            if (( ! DRY_RUN )); then
-                install -m755 -- "$backup" "$stage/$i"
-                _sha256_matches "$stage/$i" "${stock[i]}" || die "Invalid copy: $backup"
-                : > "$stage/$i.repair"
-            fi
-            continue
-        fi
-        [[ -f $file && ! -L $file && -x $file ]] || die "Expected a regular Wine executable: $file"
-        if ! _sha256_matches "$file" "${stock[i]}"; then
-            _sha256_matches "$file" "${ASSET_SHA256[$rel]}" || die "Refusing to overwrite a custom Wine file: $file"
-            [[ -f $backup ]] || die "Missing original Wine backup: $backup"
+            _check_ui_backup "$backup" "${stock[i]}"
         fi
         target=${stock[i]}
-        if [[ $PAINT_UI == --paint-ui ]]; then target=${ASSET_SHA256[$rel]}; fi
-        if _sha256_matches "$file" "$target"; then continue; fi
-        info "$PAINT_UI: $file"
+        if [[ $check == restore && -f $backup && ! -L $file && ( ! -e $file || ( -f $file && ! -s $file ) ) ]]; then
+            if [[ -f $file ]]; then previous[i]=empty; else previous[i]=missing; fi
+            info "Restoring missing or empty $file from verified backup"
+        else
+            [[ -f $file && ! -L $file && -x $file ]] || die "Expected a regular Wine executable: $file"
+            if _sha256_matches "$file" "${stock[i]}"; then
+                previous[i]=${stock[i]}
+            else
+                _sha256_matches "$file" "${ASSET_SHA256[$rel]}" || die "Refusing to overwrite a custom Wine file: $file"
+                [[ -f $backup ]] || die "Missing original Wine backup: $backup"
+                previous[i]=${ASSET_SHA256[$rel]}
+            fi
+            if [[ $PAINT_UI == --paint-ui ]]; then target=${ASSET_SHA256[$rel]}; fi
+            # An older failed install could leave the live server hard-linked
+            # to its backup. Restore it to a separate inode even if bytes match.
+            if [[ ${previous[i]} == "$target" && ! $file -ef $backup ]]; then continue; fi
+            info "$PAINT_UI: $file"
+        fi
         if (( DRY_RUN )); then continue; fi
         if [[ $PAINT_UI == --paint-ui ]]; then
             fetch_asset "$rel" src "-$ASSET_REV"
         else
             src=$backup
         fi
-        install -m755 -- "$src" "$stage/$i"
-        _sha256_matches "$stage/$i" "$target" || die "Unexpected Wine component: $src"
-        cp -p -- "$file" "$stage/$i.previous"
-    done
-    if (( DRY_RUN )); then ok "$PAINT_UI (dry run)"; exit 0; fi
-    # Finish both checks and both downloads before creating any persistent files.
-    for i in 0 1; do
-        [[ -f $stage/$i ]] || continue
-        file=${files[i]}
-        backup="$file.csp-stock"
-        if [[ -e $stage/$i.repair ]]; then
-            [[ ! -L $file && ( ! -e $file || ( -f $file && ! -s $file ) ) ]] || die "Wine file changed: $file"
-            continue
-        fi
-        cmp -s "$stage/$i.previous" "$file" || die "Wine file changed: $file"
+        _stage_file "$file"
+        stages[i]=$_file_stage
+        install -m755 -- "$src" "$_file_stage/new"
+        _sha256_matches "$_file_stage/new" "$target" || die "Unexpected Wine component: $src"
+        printf '%s  -\n' "$target" > "$_file_stage/digest"
+        ln -T -- "$_file_stage/new" "$_file_stage/incoming"
+        # A rollback must not make the live executable a hard link to its backup.
         if [[ ! -e $backup ]]; then
-            _sha256_matches "$stage/$i.previous" "${stock[i]}" || die "Wine file changed: $file"
-            ln -- "$stage/$i.previous" "$backup"
+            cp -p -- "$_file_stage/old" "$_file_stage/stock"
+            _sha256_matches "$_file_stage/stock" "${stock[i]}" || die "Wine file changed: $file"
         fi
     done
-    # Each rename is atomic even if an idle wineserver still has the old inode open.
+    if (( DRY_RUN )); then ok "$PAINT_UI (dry run)"; return; fi
+    # Finish both checks and both downloads before creating any persistent files.
+    for i in "${!stages[@]}"; do
+        file=${files[i]} stage=${stages[i]}
+        if [[ -f $stage/stock ]]; then
+            ln -T -- "$stage/stock" "$file.csp-stock"
+        fi
+    done
+    # Use the main shell's EXIT and signal handlers for both renames.
+    for i in "${!stages[@]}"; do
+        file=${files[i]} stage=${stages[i]}
+        _publish_file "$stage" "$file" "${previous[i]}"
+    done
     for i in 0 1; do
-        [[ -f $stage/$i ]] || continue
-        if ! mv -T -- "$stage/$i" "${files[i]}"; then
-            if (( i == 1 )) && [[ -f $stage/0.previous ]]; then mv -T -- "$stage/0.previous" "${files[0]}"; fi
-            die "Could not replace ${files[i]}"
+        file=${files[i]} backup=${files[i]}.csp-stock
+        target=${stock[i]}
+        if [[ $PAINT_UI == --paint-ui ]]; then target=${ASSET_SHA256[patches/paint-ui/${file##*/}]}; fi
+        if [[ ! -f $file || -L $file || ! -x $file ]] || ! _sha256_matches "$file" "$target"; then
+            die "Wine file changed: $file"
+        fi
+        if [[ $PAINT_UI == --paint-ui || -n ${stages[i]:-} || -e $backup || -L $backup ]]; then
+            _check_ui_backup "$backup" "${stock[i]}"
+            [[ ! $file -ef $backup ]] || die "Wine file shares its backup: $file"
         fi
     done
+    _committed=1
     ok "$PAINT_UI complete. Log out and back in if the pre-warm service is running."
-)
+}
 
 # DXVK uses private interfaces between its DLLs. Require the matching 3.1.1
 # pair, and install only alongside Paint. The system32 files stay untouched.
@@ -1716,6 +1792,7 @@ if [[ $UPDATE_WINE -eq 1 ]]; then
     # detect currently installed Wine version
     _current_wine=$(_detect_installed_wine) \
         || die "could not detect installed Wine version from $LAUNCH_SCRIPT"
+    _check_saved_ui "$WINE_DIR"
     info "currently installed:     Wine $_current_wine"
     info "this installer supports: Wine $WINE_VERSION"
     if (( DRY_RUN )); then

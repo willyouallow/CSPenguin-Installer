@@ -25,7 +25,10 @@ if [[ ${0##*/} == wget && -n ${TEST_ASSET_URL:-} && $2 == -O && $4 == "$TEST_ASS
     exec cp -- "$TEST_ASSET_BODY" "$3"
 fi
 case ${0##*/} in
-    systemctl) if [[ $2 == show ]]; then echo "${NEED_RELOAD:-yes}"; fi ;;
+    systemctl)
+        if [[ $2 == show ]]; then echo "${NEED_RELOAD:-yes}"; fi
+        if [[ $2 == is-active ]]; then exit "${SERVICE_STATUS:-0}"; fi
+        if [[ $2 == stop ]]; then exit "${STOP_STATUS:-0}"; fi ;;
     wget|sudo|curl|wine|wineserver|winetricks|gst-inspect-1.0) exit 1 ;;
 esac
 EOF
@@ -417,6 +420,18 @@ systemctl --user stop csp-wineserver.service
 wine regedit /S -
 systemctl --user start csp-wineserver.service
 EOF
+: > "$CALLS"
+if SERVICE_STATUS=3 IMPORT_STATUS=3 "$tmp/install.sh" --update-wine &> "$tmp/error"; then exit 1; fi
+grep -q '^wine regedit' "$CALLS"
+if grep -Eq '^systemctl --user (start|stop) ' "$CALLS"; then exit 1; fi
+[[ $(<"$runtime/marker") == previous && ! -e $client ]]
+echo 'ok: an inactive pre-warm service stays inactive during Wine rollback'
+: > "$CALLS"
+if STOP_STATUS=1 "$tmp/install.sh" --update-wine &> "$tmp/error"; then exit 1; fi
+grep -Fq 'Could not stop the wineserver service' "$tmp/error"
+if grep -Eq '^(wine|wineserver) ' "$CALLS"; then exit 1; fi
+[[ $(<"$runtime/marker") == previous && ! -e $client && -z $(find "$launcher" -name '.wine-extract.*' -print -quit) ]]
+echo 'ok: a failed service stop leaves the current Wine in place and skips registry changes'
 cat > "$tmp/bin/mv" <<'EOF'
 #!/bin/bash
 /usr/bin/mv "$@" || exit 1

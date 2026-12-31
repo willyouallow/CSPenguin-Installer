@@ -4,6 +4,10 @@ Paint repeatedly asks Wine for the same window properties while drawing the Tool
 
 The installer checks for glibc 2.38 or newer and the exact bundled files. It saves `bin/wineserver.csp-stock` and `lib/wine/x86_64-unix/win32u.so.csp-stock` in the Wine directory. A full Wine replacement also replaces that directory. Run `--paint-ui` again after a Wine repair if needed.
 
+`--restore-ui` can recover either or both missing or empty files from verified backups, including installations with the Wine libraries under `lib64`. It also separates a working file from its backup if a previous failed install left them hard-linked. It refuses to overwrite unrecognized builds. Use `bash debug.sh --paint` to check the pair, backups and running pre-warm service.
+
+Both operations roll back interrupted replacements on HUP, INT and TERM. If rollback detects another edit, it preserves the edit and prints the recovery directory. Avoid editing files during installation: on systems without `mv --exchange`, another writer can still replace a file between the last check and the rename. Power loss and SIGKILL can interrupt the pair between renames.
+
 ## How it works
 
 - Only `CLIPStudioPaint.exe` caches results, and only for its own windows with full handles. Set `CSP_PROP_CACHE=0` before starting Paint to disable caching. Other processes still use the standard request path.

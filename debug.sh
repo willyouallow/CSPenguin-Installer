@@ -139,6 +139,97 @@ if [[ ${1:-} == --compat ]]; then
     exit 0
 fi
 
+# Keep the standalone diagnostic usable without downloading or sourcing an
+# installer. tests/paint-ui.sh checks these identities against install.sh.
+paint_hash() {
+    local sum
+    # The installer accepts linked system DXVK files when their contents match.
+    [[ -f $1 && -s $1 && -r $1 && ( ! -L $1 || ${2:-} == system ) ]] || return 1
+    sum=$(sha256sum < "$1" 2>/dev/null) || return 1
+    printf '%s' "${sum%% *}"
+}
+
+check_paint() (
+    local server="$WINE_DIR/bin/wineserver" dir=${CSP_EXE%/*} pid file hash i
+    local alt="$WINE_DIR/lib64/wine/x86_64-unix/win32u.so" conflict=0
+    local -a files=("$server" "$WINE_DIR/lib/wine/x86_64-unix/win32u.so")
+    local -a stock=(64489e62e6faf2e88daedc3d427c001ec59be10a9fd60191db20370636374c82
+                    482238c175dfd1b4734ecea41273c4689f3a6b6fdd8e707176c29346801a0db2)
+    local -a patched=(25aaaa598108edc2db0041c51a4327e22281d1586d8c75bdca57731fe4eac6f1
+                      02a83e8eb89db28152e0af0c4f5cac44fd50efc905c8602df43d6b266d12c188)
+    local -a state=()
+    echo '[Paint optimizations]'
+    if ! command -v sha256sum >/dev/null; then warn 'sha256sum unavailable'; return; fi
+    if [[ ! -f $CSP_EXE ]]; then warn 'Paint missing; check WINEPREFIX'; return; fi
+    if [[ $WINE_VERSION == wine-11.4 ]]; then
+        if [[ -e $alt || -L $alt || -e $alt.csp-stock || -L $alt.csp-stock ]]; then
+            file=${files[1]}
+            if [[ ! ${file%/*} -ef ${alt%/*} && ( -e $file || -L $file || -e $file.csp-stock || -L $file.csp-stock ) ]]; then
+                warn 'Conflicting win32u.so files or backups in lib and lib64. Check both directories first.'
+                conflict=1
+            else
+                files[1]=$alt
+            fi
+        fi
+        for i in 0 1; do
+            file=${files[i]}
+            hash=$(paint_hash "$file")
+            if [[ ! -x $file || -z $hash ]]; then state[i]=unavailable
+            elif [[ $hash == "${stock[i]}" ]]; then state[i]=stock
+            elif [[ $hash == "${patched[i]}" ]]; then state[i]=patched
+            else state[i]=unknown; fi
+            if [[ ${state[i]} == patched || -e $file.csp-stock || -L $file.csp-stock ]] &&
+               [[ $(paint_hash "$file.csp-stock") != "${stock[i]}" ]]; then
+                warn "${file##*/}.csp-stock missing or invalid; check the backup before restoring"
+            elif [[ ${state[i]} == stock && $file -ef $file.csp-stock ]]; then
+                warn "${file##*/} shares its backup; close Wine and run install.sh --restore-ui to separate the files"
+            fi
+        done
+        case "$conflict ${state[*]}" in
+            '1 '*) ;;
+            '0 patched patched') ok 'Tool switching: --paint-ui pair installed' ;;
+            '0 stock stock') info 'Tool switching: stock Wine 11.4' ;;
+            *) warn "Check Wine pair: wineserver=${state[0]}, win32u.so=${state[1]}" ;;
+        esac
+        pid=$(systemctl --user show csp-wineserver.service -p MainPID --value 2>/dev/null) || pid=''
+        if [[ $pid =~ ^[1-9][0-9]*$ && -e /proc/$pid/exe ]]; then
+            if [[ /proc/$pid/exe -ef $server ]]; then
+                ok 'Pre-warm service uses the installed wineserver'
+            else
+                warn 'Pre-warm service uses a different executable; save your work and log out and back in after a Wine change'
+            fi
+        elif [[ $pid == 0 ]]; then
+            info 'Pre-warm service has no running main process'
+        else
+            info 'Could not check the pre-warm service executable'
+        fi
+    else
+        info 'Tool switching: Wine 11.4 launcher not detected; skipping pair check'
+    fi
+    shopt -s nullglob
+    local -a dxgi=("$dir"/[dD][xX][gG][iI].[dD][lL][lL]) d3d=("$dir"/[dD]3[dD]11.[dD][lL][lL])
+    local -a sys_dxgi=("$SYS32"/[dD][xX][gG][iI].[dD][lL][lL]) sys_d3d=("$SYS32"/[dD]3[dD]11.[dD][lL][lL])
+    if [[ -L $dir ]]; then
+        warn 'Idle CPU: the Paint directory is a symlink; the installer will leave it alone'
+    elif (( ! ${#dxgi[@]} )); then
+        info 'Idle CPU: no Paint-local DXGI'
+    elif (( ${#dxgi[@]} != 1 )) || [[ $(paint_hash "${dxgi[0]}") != 5832899d5b7e028a162f4cae64bcfd4088452fb60eb65f8fa321f57153c8d26a ]]; then
+        warn 'Idle CPU: unrecognized, linked or duplicate Paint-local DXGI; check manually'
+    elif (( ${#d3d[@]} || ${#sys_dxgi[@]} != 1 || ${#sys_d3d[@]} != 1 )) ||
+         [[ $(paint_hash "${sys_dxgi[0]}" system) != e3c1178eb7f0dd59f91bcfcc257549e5b9cfdb5e8508719293de7f8704f53160 ||
+            $(paint_hash "${sys_d3d[0]}" system) != 0a203b6255c893430f0a8461c618962df04e62aa41538d5a875b21868317cf9f ]]; then
+        warn 'Idle CPU: cannot verify DXVK 3.1.1 pair; close Paint and run install.sh --restore-idle before changing DXVK'
+    else
+        ok 'Idle CPU: --paint-idle installed with matching DXVK 3.1.1'
+    fi
+    info 'These checks describe installed files. A running Paint process can still use older files or session overrides.'
+)
+
+if [[ ${1:-} == --paint ]]; then
+    check_paint
+    exit 0
+fi
+
 check_runtime_libs() {
     local label="$1" path="$2" deps missing
     if [[ ! -f $path ]]; then warn "$label MISSING ($path)"; return; fi
@@ -267,6 +358,8 @@ check "thumbnailer binary" "$HOME/.local/bin/clip-thumbnailer"
 check "MIME type: clip.xml" "$HOME/.local/share/mime/packages/clip.xml"
 check "thumbnailer entry" "$HOME/.local/share/thumbnailers/clip.thumbnailer"
 
+echo ""
+check_paint
 echo ""
 echo "[wineserver service]"
 if systemctl --user is-enabled csp-wineserver.service &>/dev/null; then
