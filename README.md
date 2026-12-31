@@ -251,6 +251,8 @@ Please [report problems with this fork here](https://github.com/willyouallow/CSP
 
 Run `bash tests/regression.sh`, `bash tests/runtime-deps.sh`, `bash tests/paint-ui.sh` and `bash tests/tablet.sh` from the checkout. The offline tests use a temporary home and stand-ins for Wine, system services, downloads and X11. Python 3 enables the interactive installation tests via a pseudo-terminal. Testing CSP itself requires a separate installation.
 
+Run `python3 -I tests/paths.py` to check literal paths in generated launchers, desktop and thumbnailer entries, and the pre-warm unit. It uses fake Wine. Gio, `desktop-file-validate` and `systemd-analyze` checks run when available, without starting a service.
+
 Run `python3 -I tests/dialogs.py` to test modal stacking in a private Weston/Xwayland session. It uses Bubblewrap and Python Xlib, and skips if unavailable.
 
 Run `python3 tests/thumbnailer.py` to test the bundled Linux x86-64 thumbnailer with generated SQLite and PNG fixtures. To test a local build:

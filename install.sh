@@ -1096,23 +1096,23 @@ _write_launchers() {
     {
     cat << LAUNCHEOF
 #!/usr/bin/env bash
-export LD_LIBRARY_PATH="$FREETYPE_DIR/lib64:$FREETYPE_DIR/lib32\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
-export PATH="$WINE_DIR/bin:\$PATH"
-export WINESERVER="$WINESERVER_BIN"
-export WINEPREFIX="$WINEPREFIX"
+export LD_LIBRARY_PATH=$(printf '%q' "$FREETYPE_DIR/lib64:$FREETYPE_DIR/lib32")"\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
+export PATH=$(printf '%q' "$WINE_DIR/bin")":\$PATH"
+export WINESERVER=$(printf '%q' "$WINESERVER_BIN")
+export WINEPREFIX=$(printf '%q' "$WINEPREFIX")
 export WINEDEBUG=-all
-export WINEDLLPATH="$LAUNCHER_DIR\${WINEDLLPATH:+:\$WINEDLLPATH}"
+export WINEDLLPATH=$(printf '%q' "$LAUNCHER_DIR")"\${WINEDLLPATH:+:\$WINEDLLPATH}"
 export DXVK_ASYNC=1
 export DXVK_STATE_CACHE=1
-export DXVK_CONFIG_FILE="$WINEPREFIX/dxvk.conf"
-export DXVK_STATE_CACHE_PATH="$WINEPREFIX"
+export DXVK_CONFIG_FILE=$(printf '%q' "$WINEPREFIX/dxvk.conf")
+export DXVK_STATE_CACHE_PATH=$(printf '%q' "$WINEPREFIX")
 export mesa_glthread=true
 export __GL_SHADER_DISK_CACHE=1
-export __GL_SHADER_DISK_CACHE_PATH="$WINEPREFIX"
+export __GL_SHADER_DISK_CACHE_PATH=$(printf '%q' "$WINEPREFIX")
 export RADV_PERFTEST=gpl
 export WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox --disable-gpu-compositing --disable-gpu-vsync --in-process-gpu --disable-background-networking --no-first-run --disable-sync --disable-renderer-accessibility --disable-extensions --disable-component-extensions-with-background-pages --disk-cache-size=33554432 --disable-features=msEdgeSidebar"
-CSP_EXE="$CSP_INSTALL_PATH"
-DIALOG_HELPER="$LAUNCHER_DIR/csp-dialogs.py"
+CSP_EXE=$(printf '%q' "$CSP_INSTALL_PATH")
+DIALOG_HELPER=$(printf '%q' "$LAUNCHER_DIR/csp-dialogs.py")
 LAUNCHEOF
     cat << 'LAUNCHBODY'
 
@@ -1147,7 +1147,12 @@ if (( $# )); then
         (( default_drives )) || continue
         if [[ $file != /* ]]; then
             # Wine resolves a relative path from the physical working directory.
-            if [[ -z $cwd ]]; then cwd=$(pwd -P) || default_drives=0; fi
+            if [[ -z $cwd ]]; then
+                # Command substitution otherwise strips a real trailing newline
+                # from a directory reached through a differently named symlink.
+                cwd=$(pwd -P && printf '.') || default_drives=0
+                cwd=${cwd%$'\n.'}
+            fi
             file="${cwd%/}/${file#./}"
         fi
         if [[ $file == *\\* || $file == *:* || $file == "$WINEPREFIX"/* ||
@@ -1226,30 +1231,45 @@ LAUNCHBODY
     {
     cat << LAUNCHEOF
 #!/usr/bin/env bash
-export LD_LIBRARY_PATH="$FREETYPE_DIR/lib64:$FREETYPE_DIR/lib32\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
-export PATH="$WINE_DIR/bin:\$PATH"
-export WINESERVER="$WINESERVER_BIN"
-export WINEPREFIX="$WINEPREFIX"
+export LD_LIBRARY_PATH=$(printf '%q' "$FREETYPE_DIR/lib64:$FREETYPE_DIR/lib32")"\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
+export PATH=$(printf '%q' "$WINE_DIR/bin")":\$PATH"
+export WINESERVER=$(printf '%q' "$WINESERVER_BIN")
+export WINEPREFIX=$(printf '%q' "$WINEPREFIX")
 export WINEDEBUG=-all
-export WINEDLLPATH="$LAUNCHER_DIR\${WINEDLLPATH:+:\$WINEDLLPATH}"
+export WINEDLLPATH=$(printf '%q' "$LAUNCHER_DIR")"\${WINEDLLPATH:+:\$WINEDLLPATH}"
 export DXVK_ASYNC=1
 export DXVK_STATE_CACHE=1
-export DXVK_CONFIG_FILE="$WINEPREFIX/dxvk.conf"
-export DXVK_STATE_CACHE_PATH="$WINEPREFIX"
+export DXVK_CONFIG_FILE=$(printf '%q' "$WINEPREFIX/dxvk.conf")
+export DXVK_STATE_CACHE_PATH=$(printf '%q' "$WINEPREFIX")
 export mesa_glthread=true
 export __GL_SHADER_DISK_CACHE=1
-export __GL_SHADER_DISK_CACHE_PATH="$WINEPREFIX"
+export __GL_SHADER_DISK_CACHE_PATH=$(printf '%q' "$WINEPREFIX")
 export RADV_PERFTEST=gpl
 export WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox --disable-gpu-compositing --disable-gpu-vsync --in-process-gpu --disable-renderer-accessibility --disable-extensions --disable-component-extensions-with-background-pages --disk-cache-size=33554432 --disable-features=msEdgeSidebar"
-CSP_EXE="$STUDIO_EXE"
-DIALOG_HELPER="$LAUNCHER_DIR/csp-dialogs.py"
-wine_bin="$WINE_BIN"
+CSP_EXE=$(printf '%q' "$STUDIO_EXE")
+DIALOG_HELPER=$(printf '%q' "$LAUNCHER_DIR/csp-dialogs.py")
+wine_bin=$(printf '%q' "$WINE_BIN")
 args=()
 LAUNCHEOF
     _virtual_desktop_launch
-    echo "exec \"$WINE_BIN\" \"$STUDIO_EXE\""
+    cat <<'LAUNCHBODY'
+exec "$wine_bin" "$CSP_EXE"
+LAUNCHBODY
     } | _save_launcher "$LAUNCHER_STUDIO"
     shopt -u lastpipe
+}
+
+_systemd_quote() {
+    local value=$1
+    value=${value//\\/\\\\}
+    value=${value//\"/\\\"}
+    value=${value//$'\n'/\\n}
+    value=${value//$'\r'/\\r}
+    value=${value//$'\t'/\\t}
+    value=${value//%/%%}
+    # Environment= does not expand $, but Exec* arguments do.
+    if [[ ${2:-} == exec ]]; then value=${value//\$/\$\$}; fi
+    printf '"%s"' "$value"
 }
 
 _write_prewarm_service() {
@@ -1295,18 +1315,20 @@ done
 if (( ${#libs[@]} )); then head -q -c 8M -- "${libs[@]}" >/dev/null; fi
 WARMEOF
     [[ -d $HOME/.config/systemd/user ]] || mkdir -p "$HOME/.config/systemd/user"
+    # systemd forbids a literal $ in the executable name. A fixed executable
+    # keeps that path in an argument; nice -n 0 execs it with unchanged priority.
     _save_text "$HOME/.config/systemd/user/csp-wineserver.service" 644 << EOF
 [Unit]
 Description=Wine server pre-warm for CSP
 
 [Service]
 Type=simple
-Environment="PATH=$WINE_DIR/bin:/usr/bin"
-Environment="WINEPREFIX=$WINEPREFIX"
-Environment="WINESERVER=$WINESERVER_BIN"
+Environment=$(_systemd_quote "PATH=$WINE_DIR/bin:/usr/bin")
+Environment=$(_systemd_quote "WINEPREFIX=$WINEPREFIX")
+Environment=$(_systemd_quote "WINESERVER=$WINESERVER_BIN")
 Environment=WINEDEBUG=-all
-ExecStart="$WINESERVER_BIN" -f -p
-ExecStartPost=-/usr/bin/nice -n 15 "$LAUNCHER_DIR/csp-prewarm.sh" %u
+ExecStart=/usr/bin/nice -n 0 $(_systemd_quote "$WINESERVER_BIN" exec) -f -p
+ExecStartPost=-/usr/bin/nice -n 15 $(_systemd_quote "$LAUNCHER_DIR/csp-prewarm.sh" exec) %u
 Restart=on-failure
 RestartSec=5s
 
@@ -2259,14 +2281,53 @@ fi # end UPDATE_ONLY skip
 
 # [6/7] desktop integration
 
-# Generic xdg-open treats quotes as part of the executable name. Leave simple
-# paths unquoted; desktop environments need quoting for spaces and special characters.
+_desktop_string() {
+    local value=$1
+    value=${value//\\/\\\\}
+    value=${value//$'\n'/\\n}
+    value=${value//$'\r'/\\r}
+    value=${value//$'\t'/\\t}
+    printf '%s' "$value"
+}
+
 _desktop_exec() {
+    local value=$1
+    # Generic xdg-open treats quotes as part of the executable name. Leave simple
+    # paths unquoted; desktop environments need quoting for special characters.
     if [[ $1 =~ ^[[:alnum:]_./+-]+$ ]]; then
         printf '%s' "$1"
     else
-        printf '"%s"' "${1//%/%%}"
+        value=${value//\\/\\\\}
+        value=${value//\"/\\\"}
+        value=${value//\$/\\\$}
+        value=${value//\`/\\\`}
+        value=${value//%/%%}
+        # Desktop entries unescape string values before parsing Exec quoting.
+        # Gio checks the executable before expanding %%. Put a fixed executable
+        # first when the real launcher name contains a literal percent sign.
+        # nice -n 0 preserves priority and, unlike env, accepts '=' in a path.
+        if [[ $1 == *%* ]]; then printf '/usr/bin/nice -n 0 '; fi
+        printf '"%s"' "$(_desktop_string "$value")"
     fi
+}
+
+_write_thumbnailer_entry() {
+    local entry=$1 legacy
+    legacy=$(cat <<THUMBEOF
+[Thumbnailer Entry]
+TryExec=$THUMBNAILER_BIN
+Exec="$THUMBNAILER_BIN" %i %o
+MimeType=application/x-clip;
+THUMBEOF
+    )
+    # Repair our previous template, but retain a user's custom thumbnailer.
+    if [[ -s $entry ]] && ! cmp -s -- "$entry" - <<< "$legacy"; then return 0; fi
+    _save_text "$entry" 644 <<THUMBEOF
+[Thumbnailer Entry]
+TryExec=$(_desktop_string "$THUMBNAILER_BIN")
+Exec=$(_desktop_exec "$THUMBNAILER_BIN") %i %o
+MimeType=application/x-clip;
+THUMBEOF
 }
 
 # Generic xdg-mime can fall back to file(1), which ignores shared-mime-info.
@@ -2355,7 +2416,7 @@ Type=Application
 Categories=Graphics;
 MimeType=application/x-clip;
 StartupWMClass=clipstudiopaint.exe
-Icon=$ICON_PAINT
+Icon=$(_desktop_string "$ICON_PAINT")
 Actions=WineD3D;WineConfig;
 
 [Desktop Action WineD3D]
@@ -2375,7 +2436,7 @@ Terminal=false
 Type=Application
 Categories=Graphics;
 StartupWMClass=clipstudio.exe
-Icon=$ICON_STUDIO
+Icon=$(_desktop_string "$ICON_STUDIO")
 EOF
 
 ok "desktop entries"
@@ -2530,14 +2591,7 @@ fi
 
 _THUMB_DIR="$HOME/.local/share/thumbnailers"
 [[ -d $_THUMB_DIR ]] || mkdir -p "$_THUMB_DIR"
-if [[ ! -s "$_THUMB_DIR/clip.thumbnailer" ]]; then
-    cat > "$_THUMB_DIR/clip.thumbnailer" << THUMBEOF
-[Thumbnailer Entry]
-TryExec=$THUMBNAILER_BIN
-Exec="$THUMBNAILER_BIN" %i %o
-MimeType=application/x-clip;
-THUMBEOF
-fi
+_write_thumbnailer_entry "$_THUMB_DIR/clip.thumbnailer"
 ok ".clip thumbnails + MIME type"
 if (( FILE_MAGIC )); then _install_file_magic; fi
 
