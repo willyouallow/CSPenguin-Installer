@@ -43,16 +43,20 @@ static const GUID MY_IID_IDXGIAdapter =
 static const GUID MY_IID_IDXGISwapChain =
     {0x310d36a0,0xd2e7,0x4c0a,{0xaa,0x04,0x6a,0x9d,0x23,0xb8,0x88,0x6a}};
 
-/* Debug log */
-static FILE *gLog = nullptr;
-
-static void log_open()
+/* Check once on first use, outside DllMain. Keep Commit's output buffered. */
+static FILE *log_file()
 {
-    if (!gLog) gLog = fopen("C:\\dcomp-csp.log", "a");
+    static FILE *const file = []() -> FILE * {
+        WCHAR setting[2];
+        if (GetEnvironmentVariableW(L"CSP_DCOMP_LOG", setting, 2) != 1 || setting[0] != L'1')
+            return nullptr;
+        return fopen("C:\\dcomp-csp.log", "a");
+    }();
+    return file;
 }
 
-#define LOG(fmt, ...) do { log_open(); if (gLog) { \
-    fprintf(gLog, "[dcomp] " fmt "\n", ##__VA_ARGS__); fflush(gLog); } } while(0)
+#define LOG(fmt, ...) do { if (FILE *log = log_file()) \
+    fprintf(log, "[dcomp] " fmt "\n", ##__VA_ARGS__); } while(0)
 
 /* Forward declarations */
 struct FakeDevice;
@@ -238,8 +242,7 @@ static HRESULT STDMETHODCALLTYPE hooked_CreateSwapChain(
     IDXGIFactory *This, IUnknown *pDevice,
     DXGI_SWAP_CHAIN_DESC *pDesc, IDXGISwapChain **ppSwapChain)
 {
-    HWND hWnd = pDesc ? pDesc->OutputWindow : nullptr;
-    LOG("CreateSwapChain hwnd=%p %ux%u", hWnd,
+    LOG("CreateSwapChain hwnd=%p %ux%u", pDesc ? pDesc->OutputWindow : nullptr,
         pDesc ? pDesc->BufferDesc.Width : 0, pDesc ? pDesc->BufferDesc.Height : 0);
     return g_origCS(This, pDevice, pDesc, ppSwapChain);
 }
@@ -375,7 +378,6 @@ struct FakeTarget final : IDCompositionTarget
 {
     volatile LONG ref = 1;
     HWND               hwnd      = nullptr;
-    DWORD              exstyle   = 0;
     bool               inPopupTree = false;
     ID3D11Device      *d3dDev    = nullptr;
     FakeVisual        *root      = nullptr;
@@ -383,8 +385,7 @@ struct FakeTarget final : IDCompositionTarget
     UINT               stagingW  = 0, stagingH = 0;
     BYTE              *gdiBuf    = nullptr;   /* contiguous BGRA row buffer */
 
-    FakeTarget(HWND h)
-        : hwnd(h), exstyle(h ? GetWindowLong(h, GWL_EXSTYLE) : 0)
+    FakeTarget(HWND h) : hwnd(h)
     {
         /* Walk the parent chain: if any ancestor has WS_EX_NOREDIRECTIONBITMAP
            OR is the E583090D outer-popup class (wine 10.x doesn't propagate NRB
@@ -401,7 +402,8 @@ struct FakeTarget final : IDCompositionTarget
                 break;
             }
         }
-        LOG("FakeTarget hwnd=%p inPopupTree=%d ex=%08lx", h, (int)inPopupTree, exstyle);
+        LOG("FakeTarget hwnd=%p inPopupTree=%d ex=%08lx", h, (int)inPopupTree,
+            h ? (DWORD)GetWindowLong(h, GWL_EXSTYLE) : 0ul);
     }
     ~FakeTarget()
     {
@@ -758,7 +760,7 @@ struct FakeDevice final : IDCompositionDesktopDevice
     HRESULT STDMETHODCALLTYPE CreateTargetForHwnd(HWND hwnd, BOOL,
                                                    IDCompositionTarget **target) override
     {
-        {
+        if (log_file()) {
             char cls[128] = {}; GetClassNameA(hwnd, cls, sizeof(cls));
             HWND parent = GetParent(hwnd);
             DWORD style = GetWindowLong(hwnd, GWL_STYLE);
@@ -778,9 +780,7 @@ struct FakeDevice final : IDCompositionDesktopDevice
         }
 
         auto *t = new FakeTarget(hwnd);
-        targets.push_back(t);
-        t->AddRef(); /* for list */
-
+        targets.push_back(t); /* device owns the initial reference */
         *target = static_cast<IDCompositionTarget *>(t);
         t->AddRef(); /* for caller */
         return S_OK;
