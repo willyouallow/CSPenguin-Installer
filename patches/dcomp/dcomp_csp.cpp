@@ -12,6 +12,7 @@
 
 #include <vector>
 #include <cstdio>
+#include <atomic>
 
 /* MinGW's dcomp.h is incomplete, so all IIDs are hardcoded. */
 static const GUID MY_IID_IDCompositionVisual =
@@ -65,8 +66,7 @@ struct FakeVisual;
 struct FakeSurface;
 struct FakeCompositionSwapChain;
 
-static ID3D11Device    *g_d3dDev  = nullptr;
-static IDXGIFactory2   *g_factory = nullptr;
+static std::atomic<ID3D11Device *> g_d3dDev{nullptr};
 
 /* FakeCompositionSwapChain : IDXGISwapChain1 , backs CreateSwapChainForComposition, no HWND, just a texture */
 struct FakeCompositionSwapChain final : IDXGISwapChain1
@@ -179,19 +179,8 @@ struct FakeCompositionSwapChain final : IDXGISwapChain1
     { if(pr)*pr=DXGI_MODE_ROTATION_IDENTITY; return S_OK; }
 };
 
-/* Vtable hooks for IDXGIFactory2:
- * [24] CreateSwapChainForComposition -> DXVK returns E_NOTIMPL; we return a FakeCompositionSwapChain.
- * [15] CreateSwapChainForHwnd        -> passthrough with logging.
- * [10] CreateSwapChain               -> passthrough with logging. */
-
-/* --- CreateSwapChainForComposition hook --- */
-typedef HRESULT (STDMETHODCALLTYPE *PFN_CreateSwapChainForComposition)(
-    IDXGIFactory2*, IUnknown*, const DXGI_SWAP_CHAIN_DESC1*,
-    IDXGIOutput*, IDXGISwapChain1**);
-
-static PFN_CreateSwapChainForComposition g_origCSFC = nullptr;
-static bool g_hooked = false;
-
+/* DXVK returns E_NOTIMPL for CreateSwapChainForComposition. Leave ordinary
+ * and HWND swap chains entirely to DXGI, including when logging is enabled. */
 static HRESULT STDMETHODCALLTYPE hooked_CreateSwapChainForComposition(
     IDXGIFactory2 *This, IUnknown *pDevice,
     const DXGI_SWAP_CHAIN_DESC1 *pDesc, IDXGIOutput *,
@@ -205,7 +194,7 @@ static HRESULT STDMETHODCALLTYPE hooked_CreateSwapChainForComposition(
 
     ID3D11Device *d3d = nullptr;
     if (pDevice) pDevice->QueryInterface(MY_IID_ID3D11Device, (void**)&d3d);
-    if (!d3d)    { d3d = g_d3dDev; if (d3d) d3d->AddRef(); }
+    if (!d3d)    { d3d = g_d3dDev.load(); if (d3d) d3d->AddRef(); }
     if (!d3d)    { *ppSwapChain = nullptr; return E_FAIL; }
 
     *ppSwapChain = new FakeCompositionSwapChain(d3d, pDesc);
@@ -214,74 +203,26 @@ static HRESULT STDMETHODCALLTYPE hooked_CreateSwapChainForComposition(
     return S_OK;
 }
 
-/* CreateSwapChainForHwnd hook: passthrough with logging */
-typedef HRESULT (STDMETHODCALLTYPE *PFN_CreateSwapChainForHwnd)(
-    IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*,
-    const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**);
-
-static PFN_CreateSwapChainForHwnd g_origCSFH = nullptr;
-
-static HRESULT STDMETHODCALLTYPE hooked_CreateSwapChainForHwnd(
-    IDXGIFactory2 *This, IUnknown *pDevice, HWND hWnd,
-    const DXGI_SWAP_CHAIN_DESC1 *pDesc,
-    const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *pFSD,
-    IDXGIOutput *pOut, IDXGISwapChain1 **ppSwapChain)
-{
-    LOG("CreateSwapChainForHwnd hwnd=%p %ux%u", hWnd,
-        pDesc ? pDesc->Width : 0, pDesc ? pDesc->Height : 0);
-    return g_origCSFH(This, pDevice, hWnd, pDesc, pFSD, pOut, ppSwapChain);
-}
-
-/* CreateSwapChain hook (legacy DXGI 1.0): passthrough with logging */
-typedef HRESULT (STDMETHODCALLTYPE *PFN_CreateSwapChain)(
-    IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**);
-
-static PFN_CreateSwapChain g_origCS = nullptr;
-
-static HRESULT STDMETHODCALLTYPE hooked_CreateSwapChain(
-    IDXGIFactory *This, IUnknown *pDevice,
-    DXGI_SWAP_CHAIN_DESC *pDesc, IDXGISwapChain **ppSwapChain)
-{
-    LOG("CreateSwapChain hwnd=%p %ux%u", pDesc ? pDesc->OutputWindow : nullptr,
-        pDesc ? pDesc->BufferDesc.Width : 0, pDesc ? pDesc->BufferDesc.Height : 0);
-    return g_origCS(This, pDevice, pDesc, ppSwapChain);
-}
-
 static void install_hook(IDXGIFactory2 *factory)
 {
-    if (g_hooked || !factory) return;
-    void **vtbl = *(void***)factory;
-    DWORD old = 0;
-
-    /* Hook CreateSwapChain (vtbl[10]) , legacy DXGI 1.0 */
-    if (VirtualProtect(&vtbl[10], sizeof(void*), PAGE_READWRITE, &old)) {
-        g_origCS = (PFN_CreateSwapChain)vtbl[10];
-        vtbl[10] = (void*)hooked_CreateSwapChain;
-        VirtualProtect(&vtbl[10], sizeof(void*), old, &old);
-    } else {
-        LOG("hook: VirtualProtect[10] failed %lu", GetLastError());
+    if (!factory) return;
+    // The deferred thread and device creation can reach the same page.
+    // Serialize protection changes and let a later call retry on failure.
+    static SRWLOCK lock = SRWLOCK_INIT;
+    void **slot = *(void***)factory + 24;
+    void *hook = (void*)hooked_CreateSwapChainForComposition;
+    AcquireSRWLockExclusive(&lock);
+    if (*slot != hook) {
+        DWORD old;
+        if (VirtualProtect(slot, sizeof(*slot), PAGE_READWRITE, &old)) {
+            InterlockedExchangePointer(slot, hook);
+            if (!VirtualProtect(slot, sizeof(*slot), old, &old))
+                LOG("hook: restoring protection failed %lu", GetLastError());
+        } else {
+            LOG("hook: VirtualProtect[24] failed %lu", GetLastError());
+        }
     }
-
-    /* Hook CreateSwapChainForComposition (vtbl[24]) */
-    if (VirtualProtect(&vtbl[24], sizeof(void*), PAGE_READWRITE, &old)) {
-        g_origCSFC = (PFN_CreateSwapChainForComposition)vtbl[24];
-        vtbl[24]   = (void*)hooked_CreateSwapChainForComposition;
-        VirtualProtect(&vtbl[24], sizeof(void*), old, &old);
-    } else {
-        LOG("hook: VirtualProtect[24] failed %lu", GetLastError()); return;
-    }
-
-    /* Hook CreateSwapChainForHwnd (vtbl[15]) */
-    if (VirtualProtect(&vtbl[15], sizeof(void*), PAGE_READWRITE, &old)) {
-        g_origCSFH = (PFN_CreateSwapChainForHwnd)vtbl[15];
-        vtbl[15]   = (void*)hooked_CreateSwapChainForHwnd;
-        VirtualProtect(&vtbl[15], sizeof(void*), old, &old);
-    } else {
-        LOG("hook: VirtualProtect[15] failed %lu", GetLastError());
-    }
-
-    g_hooked = true;
-    LOG("hooks installed: vtbl[10]=CreateSwapChain vtbl[15]=CreateSwapChainForHwnd vtbl[24]=CreateSwapChainForComposition");
+    ReleaseSRWLockExclusive(&lock);
 }
 
 /* FakeVisual : IDCompositionVisual2 */
@@ -468,11 +409,12 @@ struct FakeTarget final : IDCompositionTarget
             td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
             if (FAILED(d3dDev->CreateTexture2D(&td, nullptr, &stagingTex)))
                 return false;
-            gdiBuf = (BYTE *)malloc(w * h * 4);
-            if (!gdiBuf) return false;
             stagingW = w; stagingH = h;
             LOG("staging tex %ux%u for hwnd=%p", w, h, hwnd);
         }
+
+        if (!gdiBuf) gdiBuf = (BYTE *)malloc((size_t)w * h * 4);
+        if (!gdiBuf) return false;
 
         /* GPU copy src → staging, then read back */
         ID3D11DeviceContext *ctx = nullptr;
@@ -481,8 +423,7 @@ struct FakeTarget final : IDCompositionTarget
 
         D3D11_MAPPED_SUBRESOURCE mapped = {};
         HRESULT hr = ctx->Map(stagingTex, 0, D3D11_MAP_READ, 0, &mapped);
-        ctx->Release();
-        if (FAILED(hr)) return false;
+        if (FAILED(hr)) { ctx->Release(); return false; }
 
         /* Compact rows if GPU pitch differs from width*4 */
         UINT rowBytes = w * 4;
@@ -495,10 +436,8 @@ struct FakeTarget final : IDCompositionTarget
                 memcpy(d, s, rowBytes);
         }
 
-        ID3D11DeviceContext *ctx2 = nullptr;
-        d3dDev->GetImmediateContext(&ctx2);
-        ctx2->Unmap(stagingTex, 0);
-        ctx2->Release();
+        ctx->Unmap(stagingTex, 0);
+        ctx->Release();
 
         /* GDI blit to HWND */
         HDC hdc = GetDC(hwnd);
@@ -695,13 +634,11 @@ struct FakeDevice final : IDCompositionDesktopDevice
     {
         LOG("Device::Commit (%zu targets)", targets.size());
 
-        static int isPaint = -1;
-        if (isPaint < 0) {
+        static const bool isPaint = [] {
             char exe[MAX_PATH] = {};
-            GetModuleFileNameA(nullptr, exe, sizeof(exe));
-            isPaint = (strstr(exe, "CLIPStudioPaint") != nullptr) ? 1 : 0;
-            LOG("process: %s -> isPaint=%d", exe, isPaint);
-        }
+            GetModuleFileNameA(nullptr, exe, sizeof(exe) - 1);
+            return strstr(exe, "CLIPStudioPaint") != nullptr;
+        }();
 
         /* In Paint: only commit targets in a popup/dialog subtree
            (window or ancestor has WS_EX_NOREDIRECTIONBITMAP).
@@ -839,9 +776,10 @@ HRESULT WINAPI DCompositionCreateDevice2(IUnknown *renderingDevice, REFIID iid, 
         LOG("  no IDXGIFactory2"); delete dev; return E_FAIL;
     }
 
-    /* Store globals for the hook and lazy swap-chain creation */
-    if (!g_d3dDev)  { g_d3dDev  = dev->d3dDev;  g_d3dDev->AddRef(); }
-    if (!g_factory) { g_factory = dev->factory; g_factory->AddRef(); }
+    // Publish a single owned fallback reference for the process lifetime.
+    ID3D11Device *empty = nullptr;
+    dev->d3dDev->AddRef();
+    if (!g_d3dDev.compare_exchange_strong(empty, dev->d3dDev)) dev->d3dDev->Release();
     install_hook(dev->factory);
     dev->retain_celsys_fonts();
 
