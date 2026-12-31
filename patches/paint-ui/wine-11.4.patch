@@ -1,0 +1,222 @@
+--- a/dlls/win32u/ntuser_private.h
++++ b/dlls/win32u/ntuser_private.h
+@@ -128,6 +128,7 @@
+     DWORD                         clipping_reset;         /* time when clipping was last reset */
+     struct session_thread_data   *session_data;           /* shared session thread data */
+     struct mouse_tracking_info   *mouse_tracking_info;    /* NtUserTrackMouseEvent handling */
++    struct property_cache_entry  *property_cache;         /* optional Paint GetProp cache */
+ };
+
+ C_ASSERT( sizeof(struct user_thread_info) <= sizeof(((TEB *)0)->Win32ClientInfo) );
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -7465,6 +7465,7 @@
+     if (thread_info->idle_event) NtClose( thread_info->idle_event );
+     free( thread_info->session_data );
+     free( thread_info->mouse_tracking_info );
++    free( thread_info->property_cache );
+
+     exiting_thread_id = 0;
+ }
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -24,6 +24,7 @@
+ #endif
+
+ #include <assert.h>
++#include <stdlib.h>
+
+ #include "ntstatus.h"
+ #include "ntgdi_private.h"
+@@ -54,6 +55,7 @@
+
+ static volatile unsigned int startup_info_flags;
+ static unsigned int startup_show_window;
++static BOOL cache_props;
+
+ static unsigned int set_startup_info_flags( unsigned int mask, unsigned int flags )
+ {
+@@ -70,6 +72,11 @@
+ void init_startup_info(void)
+ {
+     RTL_USER_PROCESS_PARAMETERS *p = NtCurrentTeb()->Peb->ProcessParameters;
++    const WCHAR *name = wcsrchr( p->ImagePathName.Buffer, '\\' );
++    const char *opt = getenv( "CSP_PROP_CACHE" );
++    static const WCHAR paint[] = {'C','L','I','P','S','t','u','d','i','o','P','a','i','n','t','.','e','x','e',0};
++
++    cache_props = name && !wcsicmp( name + 1, paint ) && (!opt || strcmp( opt, "0" ));
+
+     startup_show_window = p->wShowWindow;
+     set_startup_info_flags( ~0u, p->dwFlags );
+@@ -1632,6 +1639,17 @@
+     return ret;
+ }
+
++/* Paint queries the same properties thousands of times per palette redraw.
++ * Cache on the calling thread and only for windows belonging to this process. */
++#define PROPERTY_SLOTS 128
++struct property_cache_entry
++{
++    UINT64 id, serial;
++    ULONG_PTR value;
++    unsigned int key; /* atom or 0x10000 + name length in bytes */
++    WCHAR name[48];
++};
++
+ /***********************************************************************
+  *           NtUserGetProp   (win32u.@)
+  *
+@@ -1640,14 +1658,53 @@
+  */
+ HANDLE WINAPI NtUserGetProp( HWND hwnd, const WCHAR *str )
+ {
++    struct property_cache_entry *cache = NULL;
++    struct user_entry entry;
++    UINT64 serial;
++    HANDLE full;
++    WCHAR name[ARRAY_SIZE(cache->name)];
++    size_t len = IS_INTRESOURCE(str) ? 0 : lstrlenW(str) * sizeof(WCHAR);
++    unsigned int key = IS_INTRESOURCE(str) ? LOWORD(str) : 0x10000 + len;
+     ULONG_PTR ret = 0;
++
++    if (cache_props && shared_session && len <= sizeof(name) &&
++        get_user_entry( hwnd, NTUSER_OBJ_WINDOW, &entry, &full ) && hwnd == full &&
++        entry.pid == GetCurrentProcessId() && entry.id)
++    {
++        struct user_thread_info *info = get_user_thread_info();
++        unsigned int slot = USER_HANDLE_TO_INDEX(hwnd) ^ key ^ (len ? str[0] : 0);
++
++        if (!info->property_cache) info->property_cache = calloc( PROPERTY_SLOTS, sizeof(*cache) );
++        if (info->property_cache)
++        {
++            cache = &info->property_cache[slot % PROPERTY_SLOTS];
++            /* id changes even if a window handle is recycled. Only a server
++             * returning the optional serial can populate a nonzero id. */
++            if (cache->id == entry.id && cache->key == key && (!len || !memcmp( cache->name, str, len )) &&
++                cache->serial == ReadAcquire64( (const volatile LONG64 *)(shared_session + 1) ))
++                return (HANDLE)cache->value;
++            if (len) str = memcpy( name, str, len );
++        }
++    }
+
+     SERVER_START_REQ( get_window_property )
+     {
+         req->window = wine_server_user_handle( hwnd );
+         if (IS_INTRESOURCE(str)) req->atom = LOWORD(str);
+-        else wine_server_add_data( req, str, lstrlenW(str) * sizeof(WCHAR) );
+-        if (!wine_server_call_err( req )) ret = reply->data;
++        else wine_server_add_data( req, str, len );
++        if (cache) wine_server_set_reply( req, &serial, sizeof(serial) );
++        if (!wine_server_call_err( req ))
++        {
++            ret = reply->data;
++            if (cache && wine_server_reply_size( reply ) == sizeof(serial))
++            {
++                cache->id = entry.id;
++                cache->key = key;
++                if (len) memcpy( cache->name, str, len );
++                cache->value = ret;
++                cache->serial = serial;
++            }
++        }
+     }
+     SERVER_END_REQ;
+     return (HANDLE)ret;
+--- a/server/atom.c
++++ b/server/atom.c
+@@ -31,6 +31,7 @@
+ #include "unicode.h"
+ #include "request.h"
+ #include "object.h"
++#include "file.h"
+ #include "process.h"
+ #include "handle.h"
+ #include "user.h"
+@@ -213,6 +214,7 @@
+     if (i == ARRAY_SIZE(table->atoms)) return 0;
+     if (i == table->count) table->count++;
+     table->atoms[i] = entry;
++    if (table == global_table) bump_property_serial();
+     entry->atom = i + MIN_STR_ATOM;
+     return entry->atom;
+ }
+@@ -334,6 +336,7 @@
+         if (entry->prev) entry->prev->next = entry->next;
+         else table->entries[entry->hash] = entry->next;
+         table->atoms[atom - MIN_STR_ATOM] = NULL;
++        if (table == global_table) bump_property_serial();
+         free( entry );
+     }
+ }
+--- a/server/file.h
++++ b/server/file.h
+@@ -195,6 +195,18 @@
+ extern void set_session_mapping( struct mapping *mapping );
+
+ extern session_shm_t *shared_session;
++
++/* The server is the sole writer. Invalidate all Paint entries on property
++ * changes and global atom reuse, including changes made by other processes. */
++static inline void bump_property_serial(void)
++{
++    if (shared_session)
++    {
++        volatile LONG64 *serial = (volatile LONG64 *)(shared_session + 1);
++        WriteRelease64( serial, (UINT64)*serial + 1 );
++    }
++}
++
+ extern volatile void *alloc_shared_object( mem_size_t shm_size );
+ extern void free_shared_object( volatile void *object_shm );
+ extern void invalidate_shared_object( volatile void *object_shm );
+--- a/server/mapping.c
++++ b/server/mapping.c
+@@ -1373,7 +1373,9 @@
+
+     block->data = tmp;
+     block->offset = 0;
+-    block->used_size = sizeof(*shared_session);
++    /* Reserve an aligned property serial before the first variable-offset
++     * object. Existing Wine 11.4 clients use the server-supplied offsets. */
++    block->used_size = sizeof(*shared_session) + sizeof(LONG64);
+     block->block_size = size;
+
+     shared_session = tmp;
+--- a/server/window.c
++++ b/server/window.c
+@@ -487,6 +487,7 @@
+         {
+             win->properties[i].type = type;
+             win->properties[i].data = data;
++            bump_property_serial();
+             return;
+         }
+     }
+@@ -514,6 +515,7 @@
+     win->properties[free].atom = atom;
+     win->properties[free].type = type;
+     win->properties[free].data = data;
++    bump_property_serial();
+ }
+
+ /* remove a window property */
+@@ -530,6 +532,7 @@
+         {
+             if (prop->type == PROP_TYPE_STRING) release_atom( table, atom );
+             prop->type = PROP_TYPE_FREE;
++            bump_property_serial();
+             return prop->data;
+         }
+     }
+@@ -3136,4 +3139,11 @@
+         atom_t atom = name.len ? find_atom( table, &name ) : req->atom;
+         if (atom) reply->data = get_property( win, atom );
++        /* The fixed reply stays unchanged. Stock 11.4 clients request no extra
++         * data; stock servers return none, so the client falls back to RPC. */
++        if (atom && get_reply_max_size() == sizeof(LONG64))
++        {
++            LONG64 serial = *(volatile LONG64 *)(shared_session + 1);
++            if (!set_reply_data( &serial, sizeof(serial) )) clear_error();
++        }
+     }
+ }
