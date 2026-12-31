@@ -113,7 +113,7 @@ If a tiling compositor splits Paint and its popups into separate tiles, try **Gr
 
 **Dimmed CLIP STUDIO window:** a dialog can slip behind the main window and block input. With a Wine virtual desktop and Python Xlib installed (`python3-xlib` on Fedora/Debian or `python-xlib` on Arch), the CLIP STUDIO and Paint shortcuts bring covered dialogs back into view. The helper never clicks a button or chooses a response. If a notice reappears, dismiss it again. Set `CSP_WINDOW_FIXES=0` to disable the window workarounds for one launch.
 
-When you open another drawing, the launcher shares the dialog watcher for that installation. In separate-window mode, the new launcher's X11 fullscreen workaround skips windows that were already open.
+When you launch Paint with **Draw** in CLIP STUDIO, the helper also keeps the PRO/EX chooser above Paint. It continues watching Paint if you close CLIP STUDIO. Opening another drawing shares the existing watcher. In separate-window mode, the new launcher's X11 fullscreen workaround skips windows that were already open.
 
 **Niri:** [docs/niri.kdl](docs/niri.kdl) is an optional rule for opening Paint or a virtual desktop named `CSP` at full column width. Copy the rule into your Niri configuration, validate it with `niri validate` and reopen Paint. The installer leaves compositor configuration alone outside KDE. Other tiling compositors can match `explorer.exe` and the title prefix `CSP - ` for that desktop. Avoid forcing every `clipstudiopaint.exe` window to maximize: dialogs share that class.
 

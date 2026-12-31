@@ -851,13 +851,25 @@ exe = os.fsencode(os.path.realpath(sys.argv[1]))
 studio = os.path.basename(exe).lower() == b'clipstudio.exe'
 app_class = 'clipstudio.exe' if studio else 'clipstudiopaint.exe'
 title = 'CLIP STUDIO' if studio else 'CLIP STUDIO PAINT'
+attached = len(sys.argv) == 3
+
+if studio:
+    import signal
+    import subprocess
+    # Draw starts Paint directly, bypassing csp-launch.sh. Its dialogs may
+    # outlive Studio. Reap finished observers while Studio is still open.
+    signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    paint = os.path.join(os.path.dirname(os.path.dirname(exe)),
+                         b'CLIP STUDIO PAINT', b'CLIPStudioPaint.exe')
 
 # One watcher per application. Studio and Paint can share a Wine desktop.
 # Keep the Paint lock compatible with existing launchers during an update.
 try:
     lock = os.path.join(os.path.dirname(__file__), 'clipstudio-launch.sh') if studio else __file__
     guard = open(lock, 'rb')
-    fcntl.flock(guard, fcntl.LOCK_EX)
+    fcntl.flock(guard, fcntl.LOCK_EX | (fcntl.LOCK_NB if attached else 0))
+except BlockingIOError:
+    sys.exit(0)  # The regular Paint launcher already owns this window.
 except OSError:
     pass  # File locking is optional on network home directories.
 
@@ -889,9 +901,8 @@ def is_application(pid):
         return False
 
 
-def watch(desktop, pid):
+def watch(desktop, pid, main=None):
     root.change_attributes(event_mask=0)
-    main = None
     popups = set()
     last_stack = None
     pending = desktop.query_tree().children
@@ -921,7 +932,14 @@ def watch(desktop, pid):
                     pending.append(w)
         for w in pending:
             try:
-                if prop(w, pid_atom) != pid or w.get_attributes().map_state != X.IsViewable:
+                if prop(w, pid_atom) != pid:
+                    if (studio and (w.get_wm_class() or ('', ''))[1].lower() == 'clipstudiopaint.exe'
+                            and w.get_wm_name() == 'CLIP STUDIO PAINT' and not w.get_wm_transient_for()
+                            and w.get_attributes().map_state == X.IsViewable):
+                        subprocess.Popen([sys.executable, '-I', __file__, paint, str(w.id)],
+                                         start_new_session=True, stdin=subprocess.DEVNULL)
+                    continue
+                if w.get_attributes().map_state != X.IsViewable:
                     continue
                 # Studio's main window and its dialogs have the same title.
                 if prop(w, kind_atom) == dialog:
@@ -953,6 +971,18 @@ def watch(desktop, pid):
 
 
 def run():
+    if attached:
+        # Subscribe before validating the exact window. If Paint closed in
+        # the meantime, never wait for another instance or another desktop.
+        main = d.create_resource_object('window', int(sys.argv[2]))
+        parent = main.query_tree().parent
+        parent.change_attributes(event_mask=X.SubstructureNotifyMask)
+        pid = prop(main, pid_atom)
+        if (pid and is_application(pid) and main.query_tree().parent == parent
+                and (parent.get_wm_class() or ('', ''))[1].lower() == 'explorer.exe'
+                and main.get_wm_name() == title and not main.get_wm_transient_for()):
+            watch(parent, pid, main)
+        return
     root.change_attributes(event_mask=X.SubstructureNotifyMask)
     desktops = set()
     pending = list(root.query_tree().children)

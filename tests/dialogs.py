@@ -38,6 +38,8 @@ def probe():
         w.set_wm_class('studio' if studio else 'paint', 'CLIPStudio.exe' if studio else 'CLIPStudioPaint.exe')
         if studio:
             w.set_wm_name('CLIP STUDIO')  # Both the main window and its dialogs.
+        elif kind == 'NORMAL':
+            w.set_wm_name('CLIP STUDIO PAINT')
         w.change_property(d.intern_atom('_NET_WM_PID'), Xatom.CARDINAL, 32, [pid])
         w.change_property(d.intern_atom('_NET_WM_WINDOW_TYPE'), Xatom.ATOM, 32,
                           [d.intern_atom('_NET_WM_WINDOW_TYPE_' + kind)])
@@ -49,7 +51,6 @@ def probe():
         return w
 
     main = window('NORMAL')
-    main.set_wm_name('CLIP STUDIO PAINT')
     modal = window(owner=main)
     tool = window('UTILITY', main)
     orphan = window()
@@ -64,7 +65,8 @@ def probe():
 
     source = Path('/install.sh').read_text().split("<<'PYEOF'\n", 1)[1].split('\nPYEOF\n', 1)[0]
     Path('csp-dialogs.py').write_text(source)
-    exe = Path('CLIPStudioPaint.exe')
+    exe = Path('CLIP STUDIO PAINT/CLIPStudioPaint.exe')
+    exe.parent.mkdir()
     exe.write_bytes(b'MZ')
 
     def expect_stack(expected, watcher=None):
@@ -122,7 +124,8 @@ def probe():
         expect_stack([tool, orphan, foreign, nested, main, modal])
         for child in (tool, orphan, foreign, nested):
             child.destroy()
-        studio = Path('CLIPStudio.exe')
+        studio = Path('CLIP STUDIO/CLIPStudio.exe')
+        studio.parent.mkdir()
         studio.write_bytes(b'MZ')
         Path('clipstudio-launch.sh').touch()
         # Both applications share a desktop, with distinct PIDs and exe mappings.
@@ -154,6 +157,39 @@ with open(sys.argv[1], 'rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_R
         main.destroy()
         d.sync()
         assert helper.wait(timeout=3) == 0, 'helper failed on main window destruction'
+        for child in (notice, orphan, modal):
+            child.destroy()
+        # Draw bypasses the Paint shortcut. The observer must follow each new
+        # Paint window, even if Studio quits with the chooser still open.
+        with subprocess.Popen([sys.executable, '-I', '-c', client, studio],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as app:
+            assert app.stdout.readline() == b'ready\n'
+            hub = window('NORMAL', pid=app.pid, studio=True)
+            notice = window(owner=hub, pid=app.pid, studio=True)
+            hub.configure(stack_mode=X.Above)
+            watcher = subprocess.Popen([sys.executable, '-I', 'csp-dialogs.py', studio])
+            expect_stack([hub, notice], watcher)
+            for close_studio in (False, True):
+                main = window('NORMAL')
+                chooser = window(owner=main)
+                main.configure(stack_mode=X.Above)
+                expect_stack([hub, notice, main, chooser], watcher)
+                if close_studio:
+                    notice.destroy()
+                    hub.destroy()
+                    d.sync()
+                    assert watcher.wait(timeout=3) == 0
+                    main.configure(stack_mode=X.Above)
+                    expect_stack([main, chooser], app)
+                chooser.destroy()
+                main.destroy()
+                d.sync()
+                # The observer releases Paint's lock on exit. A stale XID
+                # must also exit immediately instead of claiming the next app.
+                subprocess.run([sys.executable, '-I', '-c',
+                                "import fcntl; fcntl.flock(open('csp-dialogs.py'), fcntl.LOCK_EX)"],
+                               timeout=3, check=True)
+                subprocess.run([*helper.args, str(main.id)], timeout=3, check=True)
         while d.pending_events():
             event = d.next_event()
             assert event.type not in (X.FocusIn, X.FocusOut, X.ButtonPress, X.ButtonRelease), event
@@ -170,7 +206,7 @@ with open(sys.argv[1], 'rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_R
             d.sync()
             subprocess.run(helper.args, timeout=3, check=True)
             native.destroy()
-    print('ok: CLIP STUDIO and Paint dialog stacking, independent locks, focus, clicks and helper exit')
+    print('ok: CLIP STUDIO, Draw and direct Paint dialogs, independent locks, focus, clicks and helper exit')
 
 
 def run():
