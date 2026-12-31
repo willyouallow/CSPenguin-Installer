@@ -206,7 +206,10 @@ done
 mv "$tmp/server" "$runtime/bin/wineserver"
 echo 'ok: corrupt and incomplete Wine archives leave the previous runtime in place'
 
+idle_dll="${csp%/*}/dxgi.dll"
+cp patches/paint-idle/dxgi.dll "$idle_dll"
 ./install.sh --update > "$tmp/update"
+cmp patches/paint-idle/dxgi.dll "$idle_dll"
 [[ $(grep -c '^wine ' "$CALLS") == 1 ]]
 grep -Fxq 'REGEDIT4' "$HOME/import.reg"
 grep -Fxq '"mfplat"="native,builtin"' "$HOME/import.reg"
@@ -341,10 +344,12 @@ for target in "$ntdll" "$winepath" "$runtime/lib64/wine/x86_64-windows/winepath.
     : > "$HOME/import.reg"
     "$tmp/install.sh" --update-wine > "$tmp/update"
     if grep -Eq '^"Version"=|AppDefaults' "$HOME/import.reg"; then exit 1; fi
+    cmp patches/paint-idle/dxgi.dll "$idle_dll"
     grep -Fq 'repairing incomplete Wine' "$tmp/update"
     [[ -s $target && -L $winepath && $winepath -ef $runtime/bin/wine ]]
 done
 mv -T "$tmp/winepath" "$winepath"
+rm "$idle_dll"
 mv "$runtime/lib64/wine" "$runtime/lib/"
 echo 'ok: Wine repair restores ntdll.so, the winepath symlink, winepath.exe and winex11.so from a complete lib64 archive'
 

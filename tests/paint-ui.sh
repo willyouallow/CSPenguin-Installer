@@ -81,3 +81,72 @@ bash -s -- --paint-ui < "$tmp/install.sh" > "$tmp/log" 2>&1
 patched
 [[ -z $(find "$wine" -name '.paint-ui.*' -print -quit) ]]
 echo 'ok: standalone UI mode rejects corrupt cache entries and accepts verified assets'
+
+sys32="$WINEPREFIX/drive_c/windows/system32"
+dir=${paint%/*}
+local_dxgi="$dir/dxgi.dll"
+mkdir -p "$sys32"
+printf dxgi > "$sys32/dxgi.dll"
+printf d3d11 > "$sys32/d3d11.dll"
+dxgi_hash=$(sha "$sys32/dxgi.dll")
+d3d_hash=$(sha "$sys32/d3d11.dll")
+sed -e "s/e3c1178eb7f0dd59f91bcfcc257549e5b9cfdb5e8508719293de7f8704f53160/$dxgi_hash/" \
+    -e "s/0a203b6255c893430f0a8461c618962df04e62aa41538d5a875b21868317cf9f/$d3d_hash/" \
+    install.sh > "$tmp/install.sh"
+run --paint-idle --dry-run
+[[ ! -e $local_dxgi ]]
+if run --paint-idle --restore-ui || run --update --restore-idle; then exit 1; fi
+if bash -s -- --paint-idle < "$tmp/install.sh" > "$tmp/log" 2>&1; then exit 1; fi
+mv "$wine/bin/wine" "$tmp/saved-wine"
+if run --paint-idle --dry-run; then exit 1; fi
+mv "$tmp/saved-wine" "$wine/bin/wine"
+for dll in dxgi d3d11; do
+    echo custom > "$sys32/$dll.dll"
+    if run --paint-idle; then exit 1; fi
+    printf '%s' "$dll" > "$sys32/$dll.dll"
+    if [[ $dll == dxgi ]]; then upper=DXGI.DLL; else upper=D3D11.DLL; fi
+    cp "$sys32/$dll.dll" "$sys32/$upper"
+    if run --paint-idle; then exit 1; fi
+    rm "$sys32/$dll.dll"
+    run --paint-idle --dry-run
+    mv "$sys32/$upper" "$sys32/$dll.dll"
+done
+for name in DXGI.DLL D3d11.dll dxgi.dll; do
+    echo custom > "$dir/$name"
+    if run --paint-idle; then exit 1; fi
+    [[ $(grep -c 'ERROR:' "$tmp/log") == 1 ]]
+    if [[ $name != D3d11.dll ]] && run --restore-idle; then exit 1; fi
+    [[ $(<"$dir/$name") == custom ]]
+    rm "$dir/$name"
+done
+ln -s missing "$local_dxgi"
+if run --paint-idle || run --restore-idle; then exit 1; fi
+[[ -L $local_dxgi ]]
+rm "$local_dxgi"
+run --paint-idle
+run --paint-idle
+run --restore-idle --dry-run
+cmp patches/paint-idle/dxgi.dll "$local_dxgi"
+run --dry-run --update
+run --dry-run --update-wine
+echo custom > "$dir/DXGI.DLL"
+if run --paint-idle || run --restore-idle || run --dry-run; then exit 1; fi
+grep -q 'Resolve duplicate' "$tmp/log"
+[[ $(<"$dir/DXGI.DLL") == custom ]]
+rm "$dir/DXGI.DLL"
+cmp patches/paint-idle/dxgi.dll "$local_dxgi"
+mv "$local_dxgi" "$dir/DXGi.DLL"
+run --paint-idle
+[[ ! -e $local_dxgi ]]
+if run --dry-run; then exit 1; fi
+grep -q 'before reinstalling' "$tmp/log"
+ln -s /usr/bin/false "$tmp/bin/curl"
+sed 's#</dev/tty##g' "$tmp/install.sh" > "$tmp/menu.sh"
+if bash "$tmp/menu.sh" --update-wine > "$tmp/log" 2>&1 <<< 2; then exit 1; fi
+grep -q 'before reinstalling' "$tmp/log"
+[[ $(sha "$sys32/dxgi.dll") == "$dxgi_hash" && $(sha "$sys32/d3d11.dll") == "$d3d_hash" ]]
+rm "$sys32/d3d11.dll"
+run --restore-idle
+run --restore-idle
+[[ ! -e $local_dxgi && ! -e $dir/DXGi.DLL && -z $(find "$dir" -name '.paint-idle.*' -print -quit) ]]
+echo 'ok: Paint-only DXGI checks the DXVK pair, preserves custom DLLs and restores offline'

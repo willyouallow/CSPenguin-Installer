@@ -16,20 +16,22 @@ for arg in "$@"; do
         --dry-run|-n) DRY_RUN=1 ;;
         --update-wine|-w) UPDATE_WINE=1 ;;
         --update|-u) UPDATE_ONLY=1 ;;
-        --paint-ui|--restore-ui)
-            [[ -z $PAINT_UI ]] || { echo 'Choose one Paint UI operation.' >&2; exit 2; }
+        --paint-ui|--restore-ui|--paint-idle|--restore-idle)
+            [[ -z $PAINT_UI ]] || { echo 'Choose one Paint operation.' >&2; exit 2; }
             PAINT_UI=$arg ;;
         --help|-h)
-            echo 'Usage: install.sh [--update | --update-wine | --paint-ui | --restore-ui] [--dry-run] [--verbose] [--skip-winetricks] [--file-magic]'
+            echo 'Usage: install.sh [--update | --update-wine | --paint-ui | --restore-ui | --paint-idle | --restore-idle] [--dry-run] [--verbose] [--skip-winetricks] [--file-magic]'
             echo '  --file-magic  Register .clip with file(1) via ~/.magic if unused (install or --update).'
             echo '  --paint-ui    Enable faster tool switching on bundled Wine 11.4 (glibc 2.38+).'
             echo '  --restore-ui  Restore the two original Wine files saved by --paint-ui.'
+            echo '  --paint-idle  Reduce idle CPU in Paint with DXVK 3.1.1 (from checkout only).'
+            echo '  --restore-idle  Remove the optional Paint-local DXGI library.'
             exit 0 ;;
         *) echo "Unknown option: $arg (see --help)" >&2; exit 2 ;;
     esac
 done
 if [[ -n $PAINT_UI ]] && (( UPDATE_WINE || UPDATE_ONLY || FILE_MAGIC || SKIP_WINETRICKS )); then
-    echo 'Run the Paint UI operation separately from other install or update options.' >&2
+    echo 'Run the Paint operation separately from other install or update options.' >&2
     exit 2
 fi
 if (( UPDATE_WINE && UPDATE_ONLY )); then
@@ -1446,7 +1448,57 @@ _switch_paint_ui() (
     ok "$PAINT_UI complete. Log out and back in if the pre-warm service is running."
 )
 
-if [[ -n $PAINT_UI ]]; then
+# DXVK uses private interfaces between its DLLs. Require the matching 3.1.1
+# pair, and install only alongside Paint. The system32 files stay untouched.
+PAINT_DXGI_SHA=5832899d5b7e028a162f4cae64bcfd4088452fb60eb65f8fa321f57153c8d26a
+_switch_paint_idle() {
+    local dir=${CSP_INSTALL_PATH%/*} src="$SCRIPT_DIR/patches/paint-idle/dxgi.dll" lock target
+    [[ -d $dir && ! -L $dir ]] || die 'Paint directory missing or symlinked.'
+    exec {lock}<"$dir"
+    flock -x "$lock"
+    # Wine resolves names case-insensitively. Refuse ambiguous directories.
+    shopt -s nullglob
+    local -a existing=("$dir"/[dD][xX][gG][iI].[dD][lL][lL]) d3d=("$dir"/[dD]3[dD]11.[dD][lL][lL])
+    local -a sys_dxgi=("$SYS32"/[dD][xX][gG][iI].[dD][lL][lL]) sys_d3d=("$SYS32"/[dD]3[dD]11.[dD][lL][lL])
+    (( ${#existing[@]} <= 1 )) || die "Multiple local DXGI libraries in $dir"
+    target=${existing[0]:-"$dir/dxgi.dll"}
+    if [[ -e $target || -L $target ]]; then
+        if [[ ! -f $target || -L $target ]] || ! _sha256_matches "$target" "$PAINT_DXGI_SHA"; then
+            die "Refusing to change a custom file: $target"
+        fi
+    fi
+    if [[ $PAINT_UI == --restore-idle ]]; then
+        if [[ -f $target ]] && (( ! DRY_RUN )); then rm -- "$target"; fi
+        ok "--restore-idle: $target"
+        exit 0
+    fi
+    if [[ ! -f $CSP_INSTALL_PATH || -L $CSP_INSTALL_PATH || $(_detect_installed_wine) != 11.4 ]] || ! _wine_runtime_ready "$WINE_DIR"; then
+        die 'Paint idle mode requires an existing Paint installation with Wine 11.4.'
+    fi
+    (( ! ${#d3d[@]} )) || die "Conflicting local DLL: ${d3d[0]}"
+    if (( ${#sys_dxgi[@]} != 1 || ${#sys_d3d[@]} != 1 )) || [[ ! -f ${sys_dxgi[0]} || ! -f ${sys_d3d[0]} ]] ||
+        ! _sha256_matches "${sys_dxgi[0]}" e3c1178eb7f0dd59f91bcfcc257549e5b9cfdb5e8508719293de7f8704f53160 ||
+        ! _sha256_matches "${sys_d3d[0]}" 0a203b6255c893430f0a8461c618962df04e62aa41538d5a875b21868317cf9f; then
+        die 'Paint idle mode requires the original DXVK 3.1.1 x64 dxgi.dll and d3d11.dll.'
+    fi
+    if [[ $SCRIPT_DIR == "$DOWNLOAD_DIR" || ! -f $src ]] || ! _sha256_matches "$src" "$PAINT_DXGI_SHA"; then
+        die 'Run --paint-idle from a checkout containing the verified DXGI build and licenses.'
+    fi
+    if (( ! DRY_RUN )) && [[ ! -e $target ]]; then
+        _idle_stage=$(mktemp "$dir/.paint-idle.XXXXXXXX")
+        trap 'rm -f -- "$_idle_stage"' EXIT
+        install -m644 -- "$src" "$_idle_stage"
+        _sha256_matches "$_idle_stage" "$PAINT_DXGI_SHA" || die 'DXGI copy failed verification.'
+        ln -T -- "$_idle_stage" "$target"
+    fi
+    ok "--paint-idle: $target"
+}
+
+if [[ $PAINT_UI == --paint-idle || $PAINT_UI == --restore-idle ]]; then
+    if (( DRY_RUN )); then info 'Dry run; no files will change.'; fi
+    _switch_paint_idle
+    exit 0
+elif [[ -n $PAINT_UI ]]; then
     _switch_paint_ui
     exit 0
 fi
@@ -1641,6 +1693,16 @@ if [[ $UPDATE_ONLY -eq 1 ]]; then
 fi
 
 if [[ $UPDATE_ONLY -eq 0 ]]; then
+
+_paint_libraries=("${CSP_INSTALL_PATH%/*}"/[dD][xX][gG][iI].[dD][lL][lL])
+for _dxgi in "${_paint_libraries[@]}"; do
+    if [[ -f $_dxgi ]] && _sha256_matches "$_dxgi" "$PAINT_DXGI_SHA"; then
+        if [[ -L $_dxgi ]] || (( ${#_paint_libraries[@]} > 1 )); then
+            die "Resolve duplicate or symlinked DXGI files in ${CSP_INSTALL_PATH%/*} before reinstalling."
+        fi
+        die 'Run --restore-idle before reinstalling. A full install can change DXVK versions.'
+    fi
+done
 
 # banner + version select
 

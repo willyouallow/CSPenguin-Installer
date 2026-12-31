@@ -178,7 +178,9 @@ The installer backs up `wineserver` and `win32u.so` before replacing them. To re
 
 **Font list at startup:** [Update](#updating) to enable the cache. Paint reuses the full DirectWrite font collection in memory. If you install a font while Paint is open, restart Paint to refresh the list. To compare startup times or troubleshoot a missing font, close Paint and run `CSP_FONT_CACHE=0 ~/.local/share/cspenguin/csp-launch.sh` for one session.
 
-**High CPU usage with a canvas open:** close all Paint windows, then choose **Launch Paint with WineD3D** from the Paint shortcut's context menu. From a terminal, run:
+**Lower CPU use with DXVK 3.1.1:** close Paint and run `./install.sh --paint-idle` from a checkout. The optional [modified DXGI library](patches/paint-idle/README.md) lets the CPU sleep longer while waiting for the next refresh. It lives beside Paint and keeps the original system DLLs. Run `./install.sh --restore-idle` to remove it before upgrading DXVK or reinstalling. This option requires the original x64 DXVK 3.1.1 pair and Wine 11.4.
+
+**WineD3D:** close all Paint windows, then choose **Launch Paint with WineD3D** from the Paint shortcut's context menu. From a terminal, run:
 
 ```bash
 ~/.local/share/cspenguin/csp-launch.sh --wined3d
@@ -233,7 +235,7 @@ Please [report problems with this fork here](https://github.com/willyouallow/CSP
 
 ## Testing
 
-Run `bash tests/regression.sh` and `bash tests/runtime-deps.sh` from the checkout. The offline tests use a temporary home and stand-ins for Wine, system services, downloads and X11. Python 3 enables the interactive installation tests via a pseudo-terminal. Testing CSP itself requires a separate installation.
+Run `bash tests/regression.sh`, `bash tests/runtime-deps.sh` and `bash tests/paint-ui.sh` from the checkout. The offline tests use a temporary home and stand-ins for Wine, system services, downloads and X11. Python 3 enables the interactive installation tests via a pseudo-terminal. Testing CSP itself requires a separate installation.
 
 Run `python3 -I tests/dialogs.py` to test modal stacking in a private Weston/Xwayland session. It uses Bubblewrap and Python Xlib, and skips if unavailable.
 
