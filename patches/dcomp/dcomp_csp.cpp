@@ -8,6 +8,7 @@
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <dcomp.h>
+#include <dwrite.h>
 
 #include <vector>
 #include <cstdio>
@@ -632,11 +633,38 @@ struct FakeDevice final : IDCompositionDesktopDevice
     IDXGIDevice               *dxgiDev = nullptr;
     ID3D11Device              *d3dDev  = nullptr;
     IDXGIFactory2             *factory = nullptr;
+    HMODULE                    dwrite = nullptr;
+    IDWriteFontCollection     *fonts = nullptr;
     std::vector<FakeTarget *>  targets;
+
+    // Wine 11.4 drops the shared system collection when the last caller
+    // releases it. Paint repeatedly asks for it during startup. Keep one
+    // reference for the lifetime of its composition device.
+    void retain_paint_fonts()
+    {
+        WCHAR exe[MAX_PATH], setting[2];
+        DWORD len = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        if (!len || len >= MAX_PATH) return;
+        const WCHAR *name = wcsrchr(exe, L'\\');
+        if (!name || _wcsicmp(name + 1, L"CLIPStudioPaint.exe")) return;
+        if (GetEnvironmentVariableW(L"CSP_FONT_CACHE", setting, 2) == 1 && setting[0] == L'0') return;
+
+        // Only use the DirectWrite implementation already loaded by Paint.
+        if (!GetModuleHandleExW(0, L"dwrite.dll", &dwrite)) return;
+        auto create = reinterpret_cast<decltype(&DWriteCreateFactory)>(GetProcAddress(dwrite, "DWriteCreateFactory"));
+        IDWriteFactory *shared = nullptr;
+        if (create && SUCCEEDED(create(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                       reinterpret_cast<IUnknown **>(&shared)))) {
+            shared->GetSystemFontCollection(&fonts, FALSE);
+            shared->Release();
+        }
+    }
 
     ~FakeDevice()
     {
         for (auto *t : targets) t->Release();
+        if (fonts) fonts->Release();
+        if (dwrite) FreeLibrary(dwrite);
         if (factory) factory->Release();
         if (d3dDev)  d3dDev->Release();
         if (dxgiDev) dxgiDev->Release();
@@ -814,6 +842,7 @@ HRESULT WINAPI DCompositionCreateDevice2(IUnknown *renderingDevice, REFIID iid, 
     if (!g_d3dDev)  { g_d3dDev  = dev->d3dDev;  g_d3dDev->AddRef(); }
     if (!g_factory) { g_factory = dev->factory; g_factory->AddRef(); }
     install_hook(dev->factory);
+    dev->retain_paint_fonts();
 
     LOG("  OK d3dDev=%p factory=%p", dev->d3dDev, dev->factory);
     *ppDevice = static_cast<IDCompositionDesktopDevice *>(dev);
