@@ -41,6 +41,15 @@ For timings we used stock Wine 11.4, DXVK and a copy of the installation in a pr
 
 The [DirectWrite integration test](../tests/font-collection.cpp) compared localized names and face counts for all 233 families in this prefix. Output matched with caching on, with caching off and with the test executable renamed. The additional reference disappeared after releasing the device. Restart Paint after installing fonts during a session.
 
+### Tool switching in Paint
+
+We tested Paint EX 5.0.4 in an isolated copy of the installation on Fedora 44, a Core i7-7700HQ in power saver mode, Intel HD Graphics 630, DXVK 3.1.1 and a 1600 × 1000 virtual desktop inside Niri/Xwayland. The Tool Group palette stayed visible. Each launch opened the same 4096 × 3072 PNG. We used the [same patched Wine 11.4 build](../patches/paint-ui/README.md) throughout, with the property cache off, on, on, then off. These are comparisons within the fork.
+
+- **Returning to the brush:** after a warm-up, we timed nine `E` → `B` cycles per launch. Across 18 returns per setting, median time from sending `B` to the toolbar icon changing was **666 → 303 ms**. The corresponding Tool Group pixels changed in **668 → 306 ms**. Per-launch medians for the icon were 667 and 643 ms off, 139 and 309 ms on. Switching the other way took 205 → 198 ms overall.
+- **What changed:** in the same nine cycles, median read calls by Paint fell from 91,722 to 16,496. Linux reported zero bytes fetched from storage by Paint in each case. The cache avoids repeated round trips to wineserver and invalidates entries on changes, including writes from other processes.
+- **Subsequent documents:** opening three more PNGs per session through the launcher took a median of 3.62 → 2.32 s from invocation to the new canvas. Closing a tab took 291 → 164 ms. The opening times overlapped (2.07–4.31 s off and 1.69–3.01 s on); CPU frequency varied during the runs. This small sample does not establish a general speedup for loading files.
+- **Drawing:** median time from mouse down to a visible test stroke was 45.7 → 47.4 ms and Undo took 51.1 → 57.5 ms. Selecting another brush in the list and zooming showed no clear gain. The 940 × 680 canvas area and the tool palette matched pixel for pixel across all four runs after brush selection, zoom and fit. The test used mouse input and sampled visible pixels; it did not measure pen pressure or device latency.
+
 ### Cold file cache
 
 On an NVMe drive with Btrfs, we compared the login script from `cd385cf` with the version that also reads the Paint executable and five large DLLs. We used an isolated copy of Paint EX 5.0.4 and identified 30 local DLLs in its import table. Before each run we evicted only those 31 test files from the page cache with `POSIX_FADV_DONTNEED` and checked with `mincore` that no pages remained resident. Each result is the median of nine runs per version, alternating the order.

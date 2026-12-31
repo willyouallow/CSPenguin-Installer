@@ -11,6 +11,7 @@ Both installers support **CSP 4.x and 5.x**, bundle **Wine 11.4** and include DX
 | What you do | [Original · parka6060](https://github.com/parka6060/CSPenguin-Installer/tree/868d022adfdc3740449241f4721debbf4b1b1426) | This fork · willyouallow |
 | :--- | :--- | :--- |
 | **Start Paint** | Lightweight CJK font | Same font + [reuse of the full font list](#startup-and-brushes) |
+| **Switch from eraser to brush** | Standard Wine window queries | [Optional cache](#faster-tool-switching) with Tool Group visible |
 | **Open several drawings** | One file per launcher call | **All selected files** open as tabs |
 | **Open another file** | Scans material databases on each launch | **Skips the scan**; optional preload at login |
 | **Generate a `.clip` thumbnail** | 10.3 ms | **3.3 ms** · [same pixels](docs/upstream-issues.md#original-vs-fork-thumbnail-test) |
@@ -21,6 +22,8 @@ Both installers support **CSP 4.x and 5.x**, bundle **Wine 11.4** and include DX
 | **Verify downloads** | SHA-256 for Gecko | Also checks Wine, downloaded patches, the font and thumbnailer |
 
 **Paint startup:** in [separate tests of this fork](docs/upstream-issues.md#paint-startup-with-directwrite), enabling the font cache cut the median time to the workspace from **52.0 to 26.0 s**. With a 4096 × 3072 PNG, time to the first stroke fell from **48.3 to 32.1 s**. The thumbnail row above compares the two repositories directly.
+
+**While drawing:** on Intel HD 630, the median time from pressing `B` to seeing the brush icon change fell from **666 to 303 ms** with the [optional Wine patch](#faster-tool-switching). We compared the cache off and on in this fork. [Test details and limitations](docs/upstream-issues.md#tool-switching-in-paint)
 
 We tested **Paint EX 5.0.4** on Fedora 44 with Intel and NVIDIA graphics. A two-layer drawing retained both layers and the brush stroke after saving and reopening. Pen pressure, 3D layers and cloud sync remain untested. [Full test notes](docs/upstream-issues.md#what-we-checked-in-this-fork)
 
@@ -73,7 +76,7 @@ curl -fsSL https://raw.githubusercontent.com/willyouallow/CSPenguin-Installer/ma
 
 This requires Wine and CSP to already be installed. The update preserves an existing `dxvk.conf` and the current pre-warm opt-in. It repairs missing `.clip` preview registration and restores matching runtime patches. Changed launchers are backed up as `~/.local/share/cspenguin/*.sh.bak.*`. Reapply any custom launcher edits you still need.
 
-Wine 11.4 archives and downloaded or cached CSPenguin binaries, patches and fonts are checked against pinned SHA-256 hashes before use. Files supplied directly in a local checkout can be custom builds. This check does not cover every third-party installer or Winetricks download.
+Wine 11.4 archives and downloaded or cached CSPenguin binaries, patches and fonts are checked against pinned SHA-256 hashes before use. Files supplied directly in a local checkout can be custom builds, except for the optional Wine UI pair. This check does not cover every third-party installer or Winetricks download.
 
 ### Opening .clip files with xdg-open
 
@@ -133,6 +136,20 @@ This will migrate any old rules previous versions created and apply the current 
 10. `.clip` file association so double-clicking opens CSP
 11. KDE window rules (KDE only) so ribbon bar dropdowns appear on top of CSP instead of behind it. If this doesn't apply properly you can right click your CSP icon in your taskbar or set up window rules yourself!
 12. An optional wineserver service that caches Paint and brush data at login. The launcher skips the library scan when opening a drawing.
+
+## Faster tool switching
+
+If `E` → `B` feels slow with **Tool Group** visible, try the optional window property cache. It requires the bundled Wine 11.4 on x86-64 Linux with glibc 2.38 or newer. It keeps the palette layout, brush previews and renderer settings intact. A regular install or `--update` leaves this option alone.
+
+Close Paint and CLIP STUDIO. From a checkout run `./install.sh --paint-ui`, or use:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/willyouallow/CSPenguin-Installer/main/install.sh | bash -s -- --paint-ui
+```
+
+If the login pre-warm service is running, log out and back in after installing or restoring. Otherwise, start Paint normally. For one session without the cache, close Paint and run `CSP_PROP_CACHE=0 ~/.local/share/cspenguin/csp-launch.sh`.
+
+The installer backs up `wineserver` and `win32u.so` before replacing them. To restore both original files, run `./install.sh --restore-ui` or replace `--paint-ui` with `--restore-ui` in the command above. [Source, build and compatibility notes](patches/paint-ui/README.md)
 
 ## Startup and brushes
 

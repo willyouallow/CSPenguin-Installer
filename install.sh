@@ -7,6 +7,7 @@ FILE_MAGIC=0
 DRY_RUN=0
 UPDATE_WINE=0
 UPDATE_ONLY=0
+PAINT_UI=''
 for arg in "$@"; do
     case "$arg" in
         --verbose|-v) VERBOSE=1 ;;
@@ -15,13 +16,22 @@ for arg in "$@"; do
         --dry-run|-n) DRY_RUN=1 ;;
         --update-wine|-w) UPDATE_WINE=1 ;;
         --update|-u) UPDATE_ONLY=1 ;;
+        --paint-ui|--restore-ui)
+            [[ -z $PAINT_UI ]] || { echo 'Choose one Paint UI operation.' >&2; exit 2; }
+            PAINT_UI=$arg ;;
         --help|-h)
-            echo 'Usage: install.sh [--update | --update-wine] [--dry-run] [--verbose] [--skip-winetricks] [--file-magic]'
+            echo 'Usage: install.sh [--update | --update-wine | --paint-ui | --restore-ui] [--dry-run] [--verbose] [--skip-winetricks] [--file-magic]'
             echo '  --file-magic  Register .clip with file(1) via ~/.magic if unused (install or --update).'
+            echo '  --paint-ui    Enable faster tool switching on bundled Wine 11.4 (glibc 2.38+).'
+            echo '  --restore-ui  Restore the two original Wine files saved by --paint-ui.'
             exit 0 ;;
         *) echo "Unknown option: $arg (see --help)" >&2; exit 2 ;;
     esac
 done
+if [[ -n $PAINT_UI ]] && (( UPDATE_WINE || UPDATE_ONLY || FILE_MAGIC || SKIP_WINETRICKS )); then
+    echo 'Run the Paint UI operation separately from other install or update options.' >&2
+    exit 2
+fi
 if (( UPDATE_WINE && UPDATE_ONLY )); then
     echo 'Choose either --update or --update-wine.' >&2
     exit 2
@@ -157,7 +167,7 @@ run() {
 }
 
 # Standalone installs must use the same patch set as this checkout.
-ASSET_REV=0f4ca63581184fbdb1aac0e3f07d5b3d7b9c49a4
+ASSET_REV=7d9519a8afb3df3eeddbf0cd2beafce46cb6d4f3
 GH_RAW="https://raw.githubusercontent.com/$REPO/$ASSET_REV"
 
 # SHA-256 of the blobs at ASSET_REV. --update can also repair Wine 10.20.
@@ -165,6 +175,8 @@ declare -A ASSET_SHA256=(
     [patches/dcomp/dcomp.dll]=27e4cdbcd82f0aa8f874782d6abcab22d6466e9b06535df921448f3c56df2995
     [patches/dcomp/libwinpthread-1.dll]=6d1cc25ce73fbc57c14abab949d4a76c6994335d7287caa2790488bef922d676
     [patches/fonts/wqy-microhei.ttc]=e4bca8df123ce01b104780f576ea1a58b9a5ff1662a91124b6d3180cb6c88212
+    [patches/paint-ui/wineserver]=25aaaa598108edc2db0041c51a4327e22281d1586d8c75bdca57731fe4eac6f1
+    [patches/paint-ui/win32u.so]=02a83e8eb89db28152e0af0c4f5cac44fd50efc905c8602df43d6b266d12c188
     [patches/thumbnailer/clip-thumbnailer]=283e153f6904153dec34a12c716a239375f39878c5ce1320b0529b9e153404d4
     [patches/x86_64-unix-wine11.4/winegstreamer.so]=429f33de256ede5d29724a3016f6ad88edebf6bc44706b0a028c932dc2cbd5ae
     [patches/x86_64-windows-wine11.4/mfplat.dll]=7a242feb8be929df835ba7b9d2f27072e9c2fb0d67a02f1e3708c4b960ad6f32
@@ -1308,6 +1320,84 @@ _install_patches() {
         warn "exact patches not available for Wine ${WINE_VERSION}; video export may not work"
     fi
 }
+
+# This operation only replaces the native pair. Never start or stop Wine, run
+# regedit or change a prefix here. Mixed pairs fall back to stock GetProp.
+_switch_paint_ui() (
+    local -a files=("$WINESERVER_BIN" "$WINE_DIR/lib/wine/x86_64-unix/win32u.so")
+    local -a stock=(64489e62e6faf2e88daedc3d427c001ec59be10a9fd60191db20370636374c82
+                    482238c175dfd1b4734ecea41273c4689f3a6b6fdd8e707176c29346801a0db2)
+    local i file rel backup src target libc stage lock
+    if [[ ! -f $CSP_INSTALL_PATH || $(_detect_installed_wine) != 11.4 ]] || ! _wine_runtime_ready "$WINE_DIR"; then
+        die 'Paint UI patch requires an existing installation with bundled Wine 11.4.'
+    fi
+    if [[ $PAINT_UI == --paint-ui ]]; then
+        libc=$(getconf GNU_LIBC_VERSION 2>/dev/null || true)
+        if [[ $(uname -m) != x86_64 || ! $libc =~ ^glibc\ 2\.([0-9]+)$ ]] || (( BASH_REMATCH[1] < 38 )); then
+            die 'Paint UI binaries require x86-64 Linux with glibc 2.38 or newer.'
+        fi
+    fi
+    if (( ! DRY_RUN )); then
+        exec {lock}<"$WINE_DIR"
+        flock -x "$lock"
+        stage=$(mktemp -d "$WINE_DIR/.paint-ui.XXXXXXXX")
+        trap 'rm -rf -- "$stage"' EXIT
+    fi
+    for i in 0 1; do
+        file=${files[i]}
+        rel="patches/paint-ui/${file##*/}"
+        backup="$file.csp-stock"
+        [[ -f $file && ! -L $file && -x $file ]] || die "Expected a regular Wine executable: $file"
+        if [[ -e $backup || -L $backup ]]; then
+            if [[ ! -f $backup || -L $backup ]] || ! _sha256_matches "$backup" "${stock[i]}"; then
+                die "Invalid original Wine backup: $backup"
+            fi
+        fi
+        if ! _sha256_matches "$file" "${stock[i]}"; then
+            _sha256_matches "$file" "${ASSET_SHA256[$rel]}" || die "Refusing to overwrite a custom Wine file: $file"
+            [[ -f $backup ]] || die "Missing original Wine backup: $backup"
+        fi
+        target=${stock[i]}
+        if [[ $PAINT_UI == --paint-ui ]]; then target=${ASSET_SHA256[$rel]}; fi
+        if _sha256_matches "$file" "$target"; then continue; fi
+        info "$PAINT_UI: $file"
+        if (( DRY_RUN )); then continue; fi
+        if [[ $PAINT_UI == --paint-ui ]]; then
+            fetch_asset "$rel" src "-$ASSET_REV"
+        else
+            src=$backup
+        fi
+        install -m755 -- "$src" "$stage/$i"
+        _sha256_matches "$stage/$i" "$target" || die "Unexpected Wine component: $src"
+        cp -p -- "$file" "$stage/$i.previous"
+    done
+    if (( DRY_RUN )); then ok "$PAINT_UI (dry run)"; exit 0; fi
+    # Finish both checks and both downloads before creating any persistent files.
+    for i in 0 1; do
+        [[ -f $stage/$i ]] || continue
+        file=${files[i]}
+        backup="$file.csp-stock"
+        cmp -s "$stage/$i.previous" "$file" || die "Wine file changed: $file"
+        if [[ ! -e $backup ]]; then
+            _sha256_matches "$stage/$i.previous" "${stock[i]}" || die "Wine file changed: $file"
+            ln -- "$stage/$i.previous" "$backup"
+        fi
+    done
+    # Each rename is atomic even if an idle wineserver still has the old inode open.
+    for i in 0 1; do
+        [[ -f $stage/$i ]] || continue
+        if ! mv -T -- "$stage/$i" "${files[i]}"; then
+            if (( i == 1 )) && [[ -f $stage/0.previous ]]; then mv -T -- "$stage/0.previous" "${files[0]}"; fi
+            die "Could not replace ${files[i]}"
+        fi
+    done
+    ok "$PAINT_UI complete. Log out and back in if the pre-warm service is running."
+)
+
+if [[ -n $PAINT_UI ]]; then
+    _switch_paint_ui
+    exit 0
+fi
 
 # existing install found and no mode flag given -- ask what to do
 if [[ $DRY_RUN -eq 0 && $UPDATE_ONLY -eq 0 && $UPDATE_WINE -eq 0 && -f "$LAUNCH_SCRIPT" ]]; then
