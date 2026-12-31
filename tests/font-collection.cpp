@@ -1,6 +1,8 @@
 // Integration test for the bundled Wine 11.4 and dcomp.dll. Run in a throwaway
-// prefix, from a test directory separate from the actual Paint installation.
-// Build as CLIPStudioPaint.exe with MinGW -static -ldcomp -ld3d11 -ldwrite.
+// prefix, from a test directory separate from the actual CELSYS installation.
+// Build with MinGW -static -ldcomp -ld3d11 -ldwrite. Run as CLIPStudio.exe
+// and CLIPStudioPaint.exe with "held", then CSP_FONT_CACHE=0 with "released".
+// A different executable name must report "released" in both modes.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <d3d11.h>
