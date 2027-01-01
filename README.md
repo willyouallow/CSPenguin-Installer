@@ -249,6 +249,11 @@ Please [report problems with this fork here](https://github.com/willyouallow/CSP
 
 ## Testing
 
+GitHub Actions runs the offline shell suites, path tests and thumbnailer tests
+on Ubuntu 24.04 for branch pushes and pull requests. It does not install CSP,
+start the user's Wine prefix, publish release files or validate real GPU, pen
+pressure, cloud sync or interactive dialog behavior.
+
 Run `bash tests/regression.sh`, `bash tests/runtime-deps.sh`, `bash tests/paint-ui.sh` and `bash tests/tablet.sh` from the checkout. The offline tests use a temporary home and stand-ins for Wine, system services, downloads and X11. Python 3 enables the interactive installation tests via a pseudo-terminal. Testing CSP itself requires a separate installation.
 
 Run `python3 -I tests/paths.py` to check literal paths in generated launchers, desktop and thumbnailer entries, and the pre-warm unit. It uses fake Wine. Gio, `desktop-file-validate` and `systemd-analyze` checks run when available, without starting a service.

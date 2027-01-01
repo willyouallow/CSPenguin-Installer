@@ -1,0 +1,47 @@
+name: CSPenguin Offline CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  offline-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check shell syntax
+        run: |
+          for script in install.sh debug.sh tests/*.sh; do
+            bash -n "$script"
+          done
+
+      - name: Test installation, updates and rollback offline
+        run: bash tests/regression.sh
+
+      - name: Test runtime dependency diagnostics offline
+        run: bash tests/runtime-deps.sh
+
+      - name: Test optional UI patch installation and recovery offline
+        run: bash tests/paint-ui.sh
+
+      - name: Test tablet diagnostics offline
+        run: bash tests/tablet.sh
+
+      - name: Test generated paths with fake Wine
+        run: python3 -I tests/paths.py
+
+      - name: Test the thumbnailer with synthetic data
+        run: python3 -I tests/thumbnailer.py
