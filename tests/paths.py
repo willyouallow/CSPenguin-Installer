@@ -9,11 +9,14 @@ import tempfile
 import unittest
 
 try:
+    import gi
+    gi.require_version('Gio', '2.0')
     from gi.repository import Gio, GLib
     try:
+        gi.require_version('GioUnix', '2.0')
         from gi.repository import GioUnix
         DesktopAppInfo = GioUnix.DesktopAppInfo
-    except ImportError:
+    except (ImportError, ValueError):
         DesktopAppInfo = Gio.DesktopAppInfo
 except ImportError:
     DesktopAppInfo = None
@@ -137,8 +140,10 @@ sys.exit(19)
         for key, value in env.items():
             context.setenv(key, value)
         pids = []
-        app.launch_uris_as_manager([], context, GLib.SpawnFlags.DO_NOT_REAP_CHILD, None, None,
-                                   lambda app, pid, data: pids.append(pid), None)
+        # Older GioUnix typelibs expose this as a static alias of Gio's method.
+        # An explicit instance works with that alias and with newer bound methods.
+        DesktopAppInfo.launch_uris_as_manager(app, [], context, GLib.SpawnFlags.DO_NOT_REAP_CHILD, None, None,
+                                             lambda app, pid, data: pids.append(pid), None)
         self.assertEqual(len(pids), 1)
         _, status = os.waitpid(pids[0], 0)
         self.assertEqual(os.waitstatus_to_exitcode(status), 19)
